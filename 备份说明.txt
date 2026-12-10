@@ -1,0 +1,94 @@
+﻿RPGM Viewer（查看器版）源码备份
+================================
+
+备份时间：2026-12-10
+上游项目：https://github.com/charl1e7/rpgm-viewer
+上游版本：v1.0.0-beta4（HEAD commit 380b2a8 "fix build in actions"）
+许可证　：Apache-2.0（见根目录 LICENSE）
+
+
+一、这是什么
+------------
+这是桌面程序「RPGMViewer.exe」对应的完整源码工作副本，包含三处本地改动：
+
+1. 查看器模式（新增 rpgm-viewer/src/components/viewer/）
+   —— 命令行传入文件路径即可直接看图，支持同目录翻页、缩放、平移。
+2. 中文字体（rpgm-viewer/src/theme.rs）
+   —— 启动时加载系统 CJK 字体，避免中文文件名显示成方框。
+3. 界面汉化（app.rs、各 components/*/ui.rs、crypt_manager/mod.rs）
+   —— 76 处界面文案与错误提示翻译为简体中文。
+
+对应成品：
+  C:\Users\easya\Desktop\rpgm-viewer\RPGMViewer.exe
+  大小　：19,969,536 字节
+  SHA256：52CEFE53DF8CBA5CBB9440E8F8EE9BB3E17C60903924E79E2FAE5B22D81D2FE9
+
+注意：成品 exe 与这里的源码是同一版本；如果你改源码后重新编译，哈希会变化。
+
+
+二、目录说明
+------------
+Cargo.toml            workspace 定义（成员：rpgm-viewer / rpgm-enc / egui_logger）
+rpgm-enc\             加解密库（MV/MZ、PNG/Ogg/M4A、密钥推导）
+rpgm-viewer\          主程序（Rust + egui）
+  src\main.rs         入口与命令行参数（文件参数 / --full）
+  src\app.rs          应用状态、两种界面模式切换
+  src\theme.rs        主题 + CJK 字体加载
+  src\components\
+    viewer\           本改版新增：单文件查看器
+    file_browser\ file_entry / thumbnail_cache / ui（含汉化）
+    crypt_manager\ crypt_settings\ image_viewer\ audio\ logger\ ui_settings\
+egui_logger\          日志窗口组件
+gitassets\            截图（main-window.png / viewer-mode.png）
+README.md             本改版说明（中文）
+README.upstream.md    上游原始 README（备查）
+修改内容.patch        本次全部改动的补丁（19 个文件，含二进制）
+构建工具\             本机使用的构建辅助脚本（不属于上游仓库）
+  vendor.py           按 Cargo.lock 并行下载并解包全部依赖到本地 vendor 目录
+  build.ps1           导入 vcvars64 环境后调用 cargo 编译
+  localize.py         汉化替换脚本（精确匹配 + 出现次数校验）
+  make_testdata.py    生成 .png_ / .rpgmvp 测试素材
+  cargo-config.example.toml  离线构建用的 .cargo/config.toml 示例
+
+已排除：target\（约 1.84 GB 的编译中间产物），重新编译会自动生成。
+已包含：.git\（约 1.6 MB，含上游提交历史，可直接 git diff / git log）。
+
+
+三、构建方法
+------------
+前置：Rust 1.85 以上（edition 2024）；Windows 需要 MSVC 工具链 + Windows SDK。
+
+【常规构建】能正常访问 crates.io 的机器：
+    cd rpgm-viewer-源码
+    cargo build --release
+    产物：target\release\rpgm-viewer.exe
+
+【离线构建】像本机这样 Windows schannel TLS 不可用时：
+    1) 复制构建工具\cargo-config.example.toml 到本备份目录下的 .cargo\config.toml，
+       并把 directory 改成 vendor 目录的绝对路径；
+    2) 准备依赖（需要能联网的 Python）：
+           python 构建工具\vendor.py
+       （脚本默认工作区路径写死，使用前把文件里的 WORKSPACE / LOCK 改成当前路径）
+    3) 编译（自动导入 vcvars64）：
+           powershell -ExecutionPolicy Bypass -File 构建工具\build.ps1
+       （同样需要把 build.ps1 里的 $Workspace 改成当前目录）
+
+
+四、补丁用法
+------------
+如果上游发布了新版本，想在干净的上游代码上重放本改版：
+
+    git clone https://github.com/charl1e7/rpgm-viewer.git upstream
+    cd upstream
+    git apply --check "..\修改内容.patch"     # 先检查能否干净应用
+    git apply "..\修改内容.patch"
+
+补丁包含新增文件与截图（用了 --binary），可以完整还原本改版。
+
+
+五、其它
+--------
+- 成品 exe 未做代码签名，首次运行可能触发 SmartScreen「未知发布者」，选择「仍要运行」。
+- 程序不写系统目录、不装服务、不设开机启动；文件关联只在
+  HKEY_CURRENT_USER\Software\Classes 下（可用桌面文件夹里的「卸载.cmd」移除）。
+- 请只对合法拥有的游戏资源使用本工具；解密素材的版权归原游戏作者所有。

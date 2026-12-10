@@ -1,0 +1,170 @@
+use std::path::{Path, PathBuf};
+
+use log::{debug, trace, warn};
+
+use crate::components::audio::AudioState;
+use crate::components::crypt_manager::CryptManager;
+use crate::components::crypt_settings::ui::CryptSettingsWindow;
+use crate::components::dropped_file::DroppedFile;
+use crate::components::file_browser::FileBrowser;
+use crate::components::image_viewer::ImageViewer;
+use crate::components::logger;
+use crate::components::ui_settings::UiSettings;
+use crate::components::viewer::{ViewerAction, ViewerSession};
+use crate::theme;
+use egui::Panel;
+
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+pub struct ImageViewerApp {
+    crypt_settings: CryptManager,
+    ui_settings: UiSettings,
+    file_browser: FileBrowser,
+    dropped_file: DroppedFile,
+    image_viewer: ImageViewer,
+    #[serde(skip)]
+    viewer: Option<ViewerSession>,
+    #[serde(skip)]
+    audio: AudioState,
+}
+
+impl ImageViewerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+
+        if let Some(storage) = cc.storage {
+            let mut app: Self = eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default();
+            app.audio = AudioState::new();
+            return app;
+        }
+
+        let mut app = Self::default();
+        app.audio = AudioState::new();
+        app
+    }
+
+    /// Open a single file in the lightweight "image viewer" mode.
+    ///
+    /// This is what runs when the executable is started with a file argument
+    /// (e.g. double-clicking an encrypted asset in Explorer).
+    pub fn open_viewer(&mut self, path: PathBuf) {
+        self.viewer = Some(ViewerSession::new(path));
+    }
+
+    /// Leave viewer mode and show the regular browser UI for the file's folder.
+    fn open_in_full_ui(&mut self, path: &Path, ctx: &egui::Context) {
+        let folder = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.crypt_settings
+            .set_current_directory(folder, Some(&mut self.file_browser));
+
+        let decrypter = self.crypt_settings.get_decrypter().cloned();
+        match ImageViewer::load_image(path, ctx, decrypter) {
+            Some(texture) => {
+                self.file_browser.current_image = Some((path.to_path_buf(), texture));
+            }
+            None => warn!("Failed to load {} in the full UI", path.display()),
+        }
+        self.viewer = None;
+    }
+}
+
+impl eframe::App for ImageViewerApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, self);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // Single-file "image viewer" mode: draw nothing but the picture.
+        if let Some(mut viewer) = self.viewer.take() {
+            viewer.show(ui, &ctx);
+            match viewer.action.take() {
+                Some(ViewerAction::OpenFull(path)) => self.open_in_full_ui(&path, &ctx),
+                Some(ViewerAction::Close) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                None => self.viewer = Some(viewer),
+            }
+            return;
+        }
+
+        self.ui_settings.apply(&ctx);
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.file_browser.current_image = None;
+            debug!("Esc pressed, current_image reset to None");
+        }
+
+        Panel::top("top_panel").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.menu_button("菜单", |ui| {
+                    if ui.button("打开文件夹…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                            self.crypt_settings
+                                .set_current_directory(path, Some(&mut self.file_browser));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("加密设置").clicked() {
+                        self.crypt_settings.toggle_settings();
+                    }
+                    if ui.button("界面设置").clicked() {
+                        self.ui_settings.toggle_ui_settings();
+                    }
+                    if !cfg!(target_arch = "wasm32") {
+                        ui.separator();
+                        if ui.button("退出").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                });
+            });
+        });
+
+        if self.ui_settings.show_ui_settings {
+            use crate::components::ui_settings::ui::UiSettingsWindow;
+            UiSettingsWindow::show(&ctx, &mut self.ui_settings, &mut self.file_browser);
+        }
+
+        if self.crypt_settings.show_settings() {
+            CryptSettingsWindow::show(&ctx, &mut self.crypt_settings);
+        }
+
+        Panel::left("files_panel")
+            .resizable(true)
+            .default_size(200.0)
+            .min_size(10.0)
+            .show(ui, |ui| {
+                self.file_browser.show(
+                    ui,
+                    &ctx,
+                    &mut self.crypt_settings,
+                    &self.ui_settings,
+                    &mut self.audio,
+                );
+            });
+
+        if self.audio.is_audio_loaded() {
+            Panel::bottom("audio_player").min_size(60.0).show(ui, |ui| {
+                self.audio.show(ui);
+            });
+        }
+
+        self.image_viewer
+            .show(ui, &mut self.crypt_settings, &mut self.file_browser);
+
+        if self.ui_settings.show_logger {
+            egui::Window::new("日志")
+                .open(&mut self.ui_settings.show_logger)
+                .show(&ctx, |ui| {
+                    logger::logger_ui().show(ui);
+                });
+        }
+        self.dropped_file
+            .show(&ctx, &mut self.crypt_settings, &mut self.file_browser);
+    }
+}
