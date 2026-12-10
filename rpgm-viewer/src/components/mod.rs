@@ -1,3 +1,4 @@
+pub mod asset_io;
 pub mod audio;
 pub mod crypt_manager;
 pub mod crypt_settings;

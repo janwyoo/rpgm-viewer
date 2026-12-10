@@ -8,6 +8,11 @@ impl UiSettingsWindow {
         egui::Window::new("界面设置")
             .open(&mut settings.show_ui_settings)
             .show(ctx, |ui| {
+                ui.checkbox(&mut settings.keep_history, "启动时恢复上次打开的文件夹")
+                    .on_hover_text(
+                        "默认关闭：每次启动都是空白状态，也不会把上次的目录写进配置文件。",
+                    );
+                ui.separator();
                 ui.checkbox(&mut settings.show_thumbnails, "显示缩略图");
                 if settings.show_thumbnails {
                     ui.add(

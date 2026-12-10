@@ -1,25 +1,365 @@
 use egui::{Align2, Color32, FontId, Id, Key, Order, Rect, Sense, Vec2, ViewportCommand};
 
-use super::{ViewerAction, ViewerContent, ViewerSession};
+use super::{Screen, ViewerAction, ViewerContent, ViewerSession};
+
+const TILE_GAP: f32 = 10.0;
+const LABEL_H: f32 = 18.0;
 
 impl ViewerSession {
-    /// Draw the whole viewer (image + floating toolbar) and consume input.
+    /// Draw the viewer (gallery grid or single picture) and consume input.
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.poll_thumbnails(ctx);
         self.ensure_loaded(ctx);
-        self.handle_keys(ctx);
         self.update_window_title(ctx);
-        self.draw(ui, ctx);
-    }
 
-    fn update_window_title(&mut self, ctx: &egui::Context) {
-        let name = self.file_name();
-        if self.title.as_deref() != Some(name.as_str()) {
-            ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} — RPGM Viewer")));
-            self.title = Some(name);
+        match self.screen {
+            Screen::Gallery => {
+                self.handle_gallery_keys(ctx);
+                self.draw_gallery(ui, ctx);
+            }
+            Screen::Single => {
+                self.handle_single_keys(ctx);
+                self.draw_single(ui, ctx);
+            }
         }
     }
 
-    fn handle_keys(&mut self, ctx: &egui::Context) {
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let title = match self.screen {
+            Screen::Gallery => format!("{} — RPGM Viewer", self.folder_name()),
+            Screen::Single => format!("{} — RPGM Viewer", self.file_name()),
+        };
+        if self.title.as_deref() != Some(title.as_str()) {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = Some(title);
+        }
+    }
+
+    // ---------------------------------------------------------------- gallery
+
+    fn handle_gallery_keys(&mut self, ctx: &egui::Context) {
+        let (left, right, up, down, open, close, bigger, smaller, select_all, shift) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::Enter),
+                    i.key_pressed(Key::Escape),
+                    i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                    i.key_pressed(Key::Minus),
+                    (i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command)
+                        && i.key_pressed(Key::A),
+                    i.modifiers.shift,
+                )
+            });
+
+        let count = self.siblings.len();
+        let columns = self.columns.max(1);
+
+        if select_all {
+            self.select_all();
+        }
+
+        if count > 0 {
+            let mut target = None;
+            if left {
+                target = Some(self.focus.saturating_sub(1));
+            }
+            if right && self.focus + 1 < count {
+                target = Some(self.focus + 1);
+            }
+            if up {
+                target = Some(self.focus.saturating_sub(columns));
+            }
+            if down {
+                target = Some((self.focus + columns).min(count - 1));
+            }
+            if let Some(target) = target {
+                if shift {
+                    self.select_range_to(target);
+                } else {
+                    self.select_only(target);
+                }
+            }
+            if open {
+                self.open_single(self.focus);
+            }
+        }
+
+        if close {
+            self.action = Some(ViewerAction::Close);
+        }
+        if bigger {
+            self.tile_size = (self.tile_size * 1.2).min(320.0);
+        }
+        if smaller {
+            self.tile_size = (self.tile_size / 1.2).max(72.0);
+        }
+    }
+
+    fn draw_gallery(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let rect = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_rgb(17, 17, 19));
+
+        let total = self.siblings.len();
+        if total == 0 {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "这个文件夹里没有可查看的图片",
+                FontId::proportional(18.0),
+                Color32::from_gray(200),
+            );
+            self.draw_gallery_toolbar(ctx, rect);
+            return;
+        }
+
+        let tile = self.tile_size;
+        let cell = tile + TILE_GAP;
+        let columns = (((rect.width() - TILE_GAP) / cell).floor() as usize).max(1);
+        self.columns = columns;
+
+        let rows = total.div_ceil(columns);
+        let row_height = tile + LABEL_H + TILE_GAP;
+
+        let textures: Vec<Option<egui::TextureHandle>> =
+            (0..total).map(|index| self.thumb(index).cloned()).collect();
+        let names: Vec<String> = self
+            .siblings
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+
+        let focus = self.focus;
+        let scroll_selected = self.scroll_selected;
+        self.scroll_selected = false;
+
+        let mut clicked = None;
+        let mut visible: Vec<usize> = Vec::new();
+
+        // Leave room for the floating toolbar so it never covers the first row.
+        ui.add_space(48.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_salt("viewer_gallery_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, rows, |ui, row_range| {
+                for row in row_range {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = TILE_GAP;
+                        for column in 0..columns {
+                            let index = row * columns + column;
+                            if index >= total {
+                                break;
+                            }
+                            visible.push(index);
+
+                            let (tile_rect, response) = ui.allocate_exact_size(
+                                egui::vec2(tile, tile + LABEL_H),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter();
+
+                            let is_selected = self.is_selected(index);
+                            let background = if is_selected {
+                                Color32::from_rgb(58, 44, 92)
+                            } else if index == focus {
+                                Color32::from_rgb(44, 38, 64)
+                            } else if response.hovered() {
+                                Color32::from_rgb(36, 32, 48)
+                            } else {
+                                Color32::from_rgb(25, 25, 30)
+                            };
+                            painter.rect_filled(tile_rect, egui::CornerRadius::same(6), background);
+
+                            let inner = Rect::from_min_size(
+                                tile_rect.min + Vec2::splat(6.0),
+                                egui::vec2(tile - 12.0, tile - 12.0),
+                            );
+
+                            match &textures[index] {
+                                Some(texture) => {
+                                    let size = texture.size_vec2();
+                                    if size.x > 0.0 && size.y > 0.0 {
+                                        let scale =
+                                            (inner.width() / size.x).min(inner.height() / size.y);
+                                        painter.image(
+                                            texture.id(),
+                                            Rect::from_center_size(inner.center(), size * scale),
+                                            Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                }
+                                None => {
+                                    painter.text(
+                                        inner.center(),
+                                        Align2::CENTER_CENTER,
+                                        "…",
+                                        FontId::proportional(16.0),
+                                        Color32::from_gray(110),
+                                    );
+                                }
+                            }
+
+                            painter.text(
+                                egui::pos2(tile_rect.center().x, tile_rect.bottom() - LABEL_H * 0.5),
+                                Align2::CENTER_CENTER,
+                                truncate_name(&names[index], 20),
+                                FontId::proportional(11.0),
+                                if is_selected {
+                                    Color32::from_gray(245)
+                                } else {
+                                    Color32::from_gray(185)
+                                },
+                            );
+
+                            if response.clicked() {
+                                let (ctrl, shift) = ui.input(|i| {
+                                    (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift)
+                                });
+                                if ctrl {
+                                    // Ctrl+click toggles one tile.
+                                    self.toggle_selection(index);
+                                } else if shift {
+                                    // Shift+click selects a range.
+                                    self.select_range_to(index);
+                                } else if is_selected && self.selection_len() == 1 {
+                                    // Clicking the only selected tile again opens it.
+                                    clicked = Some(index);
+                                } else {
+                                    self.select_only(index);
+                                }
+                            }
+                            if response.double_clicked() {
+                                clicked = Some(index);
+                            }
+                            if index == focus && scroll_selected {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if response.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                        }
+                    });
+                }
+            });
+
+        self.request_thumbnails(&visible);
+
+        if let Some(index) = clicked {
+            self.open_single(index);
+            return;
+        }
+
+        self.draw_gallery_toolbar(ctx, rect);
+    }
+
+    fn draw_gallery_toolbar(&mut self, ctx: &egui::Context, rect: Rect) {
+        let mut open_folder = false;
+        let mut smaller = false;
+        let mut bigger = false;
+        let mut save_selected = false;
+        let mut full = false;
+        let mut close = false;
+
+        let selected_count = self.selection_len();
+        let info = format!(
+            "{}   共 {} 个   已选 {}",
+            self.folder_name(),
+            self.siblings.len(),
+            selected_count
+        );
+
+        egui::Area::new(Id::new("viewer_gallery_toolbar"))
+            .order(Order::Foreground)
+            .fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(150))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.style_mut().visuals.override_text_color =
+                                Some(Color32::from_gray(235));
+                            if ui.button("打开文件夹…").clicked() {
+                                open_folder = true;
+                            }
+                            ui.separator();
+                            if ui.button("缩小").on_hover_text("-").clicked() {
+                                smaller = true;
+                            }
+                            if ui.button("放大").on_hover_text("+").clicked() {
+                                bigger = true;
+                            }
+                            ui.separator();
+                            ui.label(egui::RichText::new(info).monospace());
+                            if ui
+                                .small_button("全选 (Alt+A)")
+                                .on_hover_text("选中这个文件夹里的所有图片")
+                                .clicked()
+                            {
+                                self.select_all();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    selected_count > 0,
+                                    egui::Button::new(format!("另存所选 ({selected_count})")),
+                                )
+                                .on_hover_text("把选中的图片解密后另存为 PNG")
+                                .clicked()
+                            {
+                                save_selected = true;
+                            }
+                            if ui.button("完整界面").clicked() {
+                                full = true;
+                            }
+                            if ui.button("关闭").on_hover_text("Esc").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+
+        if open_folder {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                self.open_folder(folder);
+            }
+        }
+        if smaller {
+            self.tile_size = (self.tile_size / 1.2).max(72.0);
+        }
+        if bigger {
+            self.tile_size = (self.tile_size * 1.2).min(320.0);
+        }
+        if save_selected {
+            let sources = self.selected_sources();
+            if !sources.is_empty() {
+                self.action = Some(ViewerAction::SaveBatch(sources));
+            }
+        }
+        if full {
+            self.action = Some(ViewerAction::OpenFull(self.folder.clone()));
+        }
+        if close {
+            self.action = Some(ViewerAction::Close);
+        }
+    }
+
+    // ----------------------------------------------------------------- single
+
+    fn handle_single_keys(&mut self, ctx: &egui::Context) {
         let (prev, next, fit, close) = ctx.input(|i| {
             (
                 i.key_pressed(Key::ArrowLeft)
@@ -35,7 +375,11 @@ impl ViewerSession {
         });
 
         if close {
-            self.action = Some(ViewerAction::Close);
+            if self.from_gallery {
+                self.back_to_gallery();
+            } else {
+                self.action = Some(ViewerAction::Close);
+            }
         }
         if prev {
             self.step(-1);
@@ -49,7 +393,7 @@ impl ViewerSession {
         }
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn draw_single(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         ui.painter().rect_filled(
@@ -57,6 +401,12 @@ impl ViewerSession {
             egui::CornerRadius::ZERO,
             Color32::from_rgb(17, 17, 19),
         );
+
+        // Opened from the tile grid: right click goes back to the grid.
+        if response.secondary_clicked() && self.from_gallery {
+            self.back_to_gallery();
+            return;
+        }
 
         self.handle_zoom_and_pan(&response, ctx);
 
@@ -118,7 +468,7 @@ impl ViewerSession {
             self.action = Some(action);
         }
 
-        self.draw_toolbar(ctx, rect);
+        self.draw_single_toolbar(ctx, rect);
     }
 
     /// Wheel / pinch zoom (anchored at the pointer) and drag panning.
@@ -209,18 +559,21 @@ impl ViewerSession {
         }
     }
 
-    fn draw_toolbar(&mut self, ctx: &egui::Context, rect: Rect) {
+    fn draw_single_toolbar(&mut self, ctx: &egui::Context, rect: Rect) {
         let mut prev = false;
         let mut next = false;
         let mut fit = false;
         let mut actual = false;
+        let mut gallery = false;
         let mut full = false;
+        let mut save = false;
         let mut close = false;
 
         let position = self.index + 1;
         let total = self.siblings.len();
         let percent = (self.fit_scale * self.zoom * 100.0).round().max(1.0) as i32;
         let info = format!("{}   {}/{}   {}%", self.file_name(), position, total, percent);
+        let can_go_back = self.from_gallery;
 
         egui::Area::new(Id::new("viewer_toolbar"))
             .order(Order::Foreground)
@@ -233,6 +586,9 @@ impl ViewerSession {
                         ui.horizontal(|ui| {
                             ui.style_mut().visuals.override_text_color =
                                 Some(Color32::from_gray(235));
+                            if can_go_back && ui.button("← 网格").on_hover_text("Esc").clicked() {
+                                gallery = true;
+                            }
                             if ui.button("上一张").on_hover_text("←").clicked() {
                                 prev = true;
                             }
@@ -249,6 +605,16 @@ impl ViewerSession {
                             ui.separator();
                             ui.label(egui::RichText::new(info).monospace());
                             ui.separator();
+                            if ui
+                                .button("另存")
+                                .on_hover_text("把当前图片另存为 PNG")
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                            if !can_go_back && ui.button("网格").clicked() {
+                                gallery = true;
+                            }
                             if ui.button("完整界面").clicked() {
                                 full = true;
                             }
@@ -277,6 +643,12 @@ impl ViewerSession {
             };
             self.pan = Vec2::ZERO;
         }
+        if gallery {
+            self.back_to_gallery();
+        }
+        if save {
+            self.action = Some(ViewerAction::SaveImage(self.path.clone()));
+        }
         if full {
             self.action = Some(ViewerAction::OpenFull(self.path.clone()));
         }
@@ -284,4 +656,15 @@ impl ViewerSession {
             self.action = Some(ViewerAction::Close);
         }
     }
+}
+
+/// Keep tile captions short; the full name is shown in the single view title.
+fn truncate_name(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars {
+        return name.to_owned();
+    }
+    let mut shortened: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+    shortened.push('…');
+    shortened
 }

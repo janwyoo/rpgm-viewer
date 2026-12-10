@@ -3,21 +3,17 @@
 
 use std::path::PathBuf;
 
-/// Collect existing files passed on the command line.
+/// The file or folder passed on the command line.
 ///
-/// Explorer passes the double-clicked file as the first argument, so this is
-/// what makes the "image viewer" behaviour work with a file association.
-fn files_from_args() -> Vec<PathBuf> {
+/// Explorer passes the double-clicked file as the first argument; a folder
+/// argument opens the tile gallery instead.
+fn target_from_args() -> Option<PathBuf> {
     std::env::args_os()
         .skip(1)
         .map(PathBuf::from)
-        .filter(|arg| {
-            if arg.to_string_lossy().starts_with('-') {
-                return false;
-            }
-            arg.is_file()
+        .find(|arg| {
+            !arg.to_string_lossy().starts_with('-') && (arg.is_file() || arg.is_dir())
         })
-        .collect()
 }
 
 fn wants_full_ui() -> bool {
@@ -36,7 +32,7 @@ fn main() -> eframe::Result {
         .init()
         .expect("Error initializing logger");
 
-    let files = files_from_args();
+    let target = target_from_args();
     let full_ui = wants_full_ui();
 
     let native_options = eframe::NativeOptions {
@@ -56,8 +52,10 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = rpgm_viewer::ImageViewerApp::new(cc);
             if !full_ui {
-                if let Some(first) = files.first() {
-                    app.open_viewer(first.clone());
+                match target {
+                    Some(ref path) if path.is_dir() => app.open_gallery(path.clone()),
+                    Some(ref path) => app.open_viewer(path.clone()),
+                    None => {}
                 }
             }
             Ok(Box::new(app))

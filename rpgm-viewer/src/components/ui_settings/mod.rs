@@ -1,6 +1,6 @@
 use std::time::Duration;
 pub mod ui;
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
 #[serde(default)]
 pub struct UiSettings {
     pub show_logger: bool,
@@ -12,6 +12,9 @@ pub struct UiSettings {
     pub show_ui_settings: bool,
     pub thumbnail_compression_size: u32,
     pub cache_update: u64,
+    /// Restore the last opened folder on startup; when off (default) the app
+    /// always starts empty and no folder history is written to disk.
+    pub keep_history: bool,
 }
 
 impl Default for UiSettings {
@@ -26,6 +29,7 @@ impl Default for UiSettings {
             show_ui_settings: false,
             thumbnail_compression_size: 256,
             cache_update: 60,
+            keep_history: false,
         }
     }
 }
