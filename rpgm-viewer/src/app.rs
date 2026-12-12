@@ -54,9 +54,40 @@ impl ImageViewerApp {
     /// Open a single file in the lightweight "image viewer" mode.
     ///
     /// This is what runs when the executable is started with a file argument
-    /// (e.g. double-clicking an encrypted asset in Explorer).
+    /// (e.g. double-clicking an encrypted asset in Explorer). Audio files skip
+    /// the viewer and start playing in the full UI instead.
     pub fn open_viewer(&mut self, path: PathBuf) {
+        if crate::components::audio::is_audio_path(&path) {
+            self.play_audio_in_full_ui(&path);
+            return;
+        }
         self.viewer = Some(ViewerSession::from_file(path));
+    }
+
+    /// Open the full UI rooted at `path`'s folder and start playing it.
+    fn play_audio_in_full_ui(&mut self, path: &Path) {
+        let folder = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        self.crypt_settings
+            .set_current_directory(folder.clone(), Some(&mut self.file_browser));
+        self.file_browser.current_image = None;
+
+        let items = crate::components::audio::collect_playlist_in(&folder);
+        let start = items
+            .iter()
+            .position(|item| item.path == path)
+            .unwrap_or(0);
+        let decrypter = self.crypt_settings.get_decrypter().cloned();
+        if let Err(err) = self
+            .audio
+            .play_playlist_from(items, start, decrypter.as_ref())
+        {
+            warn!("Failed to play audio from gallery: {err}");
+        }
+        self.viewer = None;
     }
 
     /// Open a folder in the Explorer-like gallery grid.
@@ -221,6 +252,7 @@ impl eframe::App for ImageViewerApp {
             viewer.show(ui, &ctx);
             match viewer.action.take() {
                 Some(ViewerAction::OpenFull(path)) => self.open_in_full_ui(&path, &ctx),
+                Some(ViewerAction::PlayAudio(path)) => self.play_audio_in_full_ui(&path),
                 Some(ViewerAction::SaveImage(path)) => {
                     self.save_image_dialog(path);
                     self.viewer = Some(viewer);
@@ -239,6 +271,10 @@ impl eframe::App for ImageViewerApp {
 
         self.ui_settings.apply(&ctx);
 
+        // Keep the tiny player moving: switch to the next track when one ends.
+        let decrypter = self.crypt_settings.get_decrypter().cloned();
+        self.audio.tick(decrypter.as_ref());
+
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.file_browser.current_image = None;
             debug!("Esc pressed, current_image reset to None");
@@ -249,6 +285,8 @@ impl eframe::App for ImageViewerApp {
                 // Flat toolbar: every action is one click away, no drop-down.
                 if ui.button("打开文件夹…").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        self.audio.stop_audio();
+                        self.file_browser.current_image = None;
                         self.crypt_settings
                             .set_current_directory(path, Some(&mut self.file_browser));
                     }
@@ -348,14 +386,23 @@ impl eframe::App for ImageViewerApp {
                 );
             });
 
-        if self.audio.is_audio_loaded() {
+        // Audio takes over the main area while a track is open; opening a picture
+        // switches back to the image view (with a slim transport bar kept below).
+        let show_audio_view =
+            self.audio.is_audio_loaded() && self.file_browser.current_image.is_none();
+
+        if !show_audio_view && self.audio.is_audio_loaded() {
             Panel::bottom("audio_player").min_size(60.0).show(ui, |ui| {
-                self.audio.show(ui);
+                self.audio.show(ui, decrypter.as_ref());
             });
         }
 
-        self.image_viewer
-            .show(ui, &mut self.crypt_settings, &mut self.file_browser);
+        if show_audio_view {
+            self.audio.show_full(ui, decrypter.as_ref());
+        } else {
+            self.image_viewer
+                .show(ui, &mut self.crypt_settings, &mut self.file_browser);
+        }
 
         if self.ui_settings.show_logger {
             egui::Window::new("日志")

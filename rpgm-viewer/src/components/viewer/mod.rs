@@ -28,6 +28,8 @@ const AUDIO_EXTS: &[&str] = &[
 pub enum ViewerAction {
     /// Leave viewer mode and show the normal browser UI rooted at this folder.
     OpenFull(PathBuf),
+    /// Leave viewer mode, open the folder and start playing this audio file.
+    PlayAudio(PathBuf),
     /// Save the currently shown picture as PNG.
     SaveImage(PathBuf),
     /// Save every picture in this list as PNG into a folder.
@@ -182,7 +184,7 @@ impl ViewerSession {
     /// Open a folder: start in the tiled gallery.
     pub fn from_folder(folder: PathBuf) -> Self {
         let mut session = Self::init(folder, 128.0);
-        session.siblings = Self::collect_in_dir(&session.path, false);
+        session.siblings = Self::collect_in_dir(&session.path, true);
         session.folder = session.path.clone();
         session.screen = Screen::Gallery;
         session.focus = 0;
@@ -541,7 +543,16 @@ mod tests {
     use super::*;
 
     fn temp_gallery() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rpgm-viewer-select-{}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Each test gets its own folder: the suite runs in parallel, so a shared
+        // per-process path made these tests delete each other's files.
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rpgm-viewer-select-{}-{id}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["a.png_", "b.png_", "c.rpgmvp"] {

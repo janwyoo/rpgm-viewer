@@ -266,7 +266,7 @@ impl FileBrowser {
                     ui.set_min_height(ui_settings.thumbnail_size);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         self.show_file_icon(ui, entry, ui_settings);
-                        let response = ui.add(egui::Button::new(&entry.name()).truncate());
+                        let response = ui.add_sized([ui.available_width().max(40.0), 18.0], egui::Button::new(&entry.name()).truncate());
                         if response.clicked() {
                             self.handle_file_click(entry, ctx, crypt_manager, audio);
                         }
@@ -276,7 +276,7 @@ impl FileBrowser {
                     });
                 } else {
                     self.show_file_icon(ui, entry, ui_settings);
-                    let response = ui.add(egui::Button::new(&entry.name()).truncate());
+                    let response = ui.add_sized([ui.available_width().max(40.0), 18.0], egui::Button::new(&entry.name()).truncate());
                     if response.clicked() {
                         self.handle_file_click(entry, ctx, crypt_manager, audio);
                     }
@@ -309,7 +309,7 @@ impl FileBrowser {
         crypt_manager: &mut CryptManager,
     ) {
         ui.label("📁");
-        let response = ui.add(egui::Button::new(&entry.name()).truncate());
+        let response = ui.add_sized([ui.available_width().max(40.0), 18.0], egui::Button::new(&entry.name()).truncate());
         if response.clicked() {
             let crypt_settings = crypt_manager.get_mut_settings().unwrap();
             crypt_settings.toggle_folder_expansion(&entry.path);
@@ -419,22 +419,21 @@ impl FileBrowser {
         audio: &mut AudioState,
     ) {
         if self.is_audio_file(&entry.path) {
-            if let Some(decrypter) = crypt_manager.get_decrypter() {
-                match std::fs::read(&entry.path) {
-                    Ok(raw_bytes) => {
-                        if let Err(e) = audio.play_audio(&entry.name(), &raw_bytes, decrypter) {
-                            error!("Failed to play audio file {:?}: {}", entry.path, e);
-                        }
-                    }
-                    Err(e) => {
-                        error!("Failed to read audio file {:?}: {}", entry.path, e);
-                    }
-                }
-            } else {
-                error!(
-                    "Cannot play encrypted audio {:?}: No decryption key set",
-                    entry.path
-                );
+            // Audio takes over the main area, so drop any picture being shown.
+            self.current_image = None;
+            let folder = entry
+                .path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let items = crate::components::audio::collect_playlist_in(&folder);
+            let start = items
+                .iter()
+                .position(|item| item.path == entry.path)
+                .unwrap_or(0);
+            if let Err(e) = audio.play_playlist_from(items, start, crypt_manager.get_decrypter())
+            {
+                error!("Failed to play audio file {:?}: {}", entry.path, e);
             }
         } else {
             let decrypter = crypt_manager.get_decrypter().cloned();

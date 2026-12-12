@@ -109,7 +109,7 @@ impl ViewerSession {
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "这个文件夹里没有可查看的图片",
+                "这个文件夹里没有可查看的文件",
                 FontId::proportional(18.0),
                 Color32::from_gray(200),
             );
@@ -135,6 +135,14 @@ impl ViewerSession {
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_default()
             })
+            .collect();
+
+        // Audio shares the grid with pictures; it gets a note icon instead of a
+        // thumbnail and starts playing when opened.
+        let audio: Vec<bool> = self
+            .siblings
+            .iter()
+            .map(|path| crate::components::audio::is_audio_path(path))
             .collect();
 
         let focus = self.focus;
@@ -205,7 +213,7 @@ impl ViewerSession {
                                     painter.text(
                                         inner.center(),
                                         Align2::CENTER_CENTER,
-                                        "…",
+                                        if audio[index] { "🎵" } else { "…" },
                                         FontId::proportional(16.0),
                                         Color32::from_gray(110),
                                     );
@@ -255,9 +263,17 @@ impl ViewerSession {
                 }
             });
 
-        self.request_thumbnails(&visible);
+        let image_indices: Vec<usize> = visible
+            .into_iter()
+            .filter(|index| !audio.get(*index).copied().unwrap_or(false))
+            .collect();
+        self.request_thumbnails(&image_indices);
 
         if let Some(index) = clicked {
+            if audio.get(index).copied().unwrap_or(false) {
+                self.action = Some(ViewerAction::PlayAudio(self.siblings[index].clone()));
+                return;
+            }
             self.open_single(index);
             return;
         }
@@ -441,13 +457,18 @@ impl ViewerSession {
                 }
             }
             Some(ViewerContent::Audio) => {
-                pending_action = self.draw_message(
-                    ui,
-                    &rect,
-                    "这是音频素材，查看器模式只显示图片",
-                    "该文件是 OGG / M4A 音频，请在完整界面里播放",
-                    Some("用完整界面打开"),
-                );
+                if self
+                    .draw_message(
+                        ui,
+                        &rect,
+                        "这是音频素材",
+                        "这是 OGG / M4A 音频，可以直接播放",
+                        Some("播放"),
+                    )
+                    .is_some()
+                {
+                    pending_action = Some(ViewerAction::PlayAudio(self.path.clone()));
+                }
             }
             Some(ViewerContent::Failed(err)) => {
                 pending_action =

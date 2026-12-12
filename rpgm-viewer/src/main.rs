@@ -37,13 +37,18 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([800.0, 600.0])
-            .with_min_inner_size([400.0, 300.0])
+            // Comfortable default: the browser, the player card and the toolbar
+            // all fit without opening a near-fullscreen window.
+            .with_inner_size([1024.0, 700.0])
+            .with_min_inner_size([900.0, 600.0])
             .with_icon(
                 // NOTE: Adding an icon is optional
                 eframe::icon_data::from_png_bytes(&include_bytes!("../assets/icon-256.png")[..])
                     .expect("Failed to load icon"),
             ),
+        // Always open at the size above instead of restoring the previous
+        // (possibly maximised) window geometry.
+        persist_window: false,
         ..Default::default()
     };
     eframe::run_native(

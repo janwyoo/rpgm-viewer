@@ -1,7 +1,7 @@
-﻿﻿﻿﻿﻿﻿﻿﻿RPGM Viewer（查看器版）源码备份
+RPGM 素材查看器（RPGM Viewer）源码备份
 ================================
 
-备份时间：2026-12-10（含网格浏览功能）
+备份时间：2026-12-12（含网格浏览功能与音乐播放器；2026-12-10 首版见 Release v2026-12-10 / v2026-12-10-2）
 上游项目：https://github.com/charl1e7/rpgm-viewer
 上游版本：v1.0.0-beta4（HEAD commit 380b2a8 "fix build in actions"）
 许可证　：Apache-2.0（见根目录 LICENSE）
@@ -9,7 +9,7 @@
 
 一、这是什么
 ------------
-这是桌面程序「RPGMViewer.exe」对应的完整源码工作副本，包含四处本地改动：
+这是桌面程序「RPGMViewer.exe」对应的完整源码工作副本，包含以下本地改动（第 8 项为 2026-12-12 新增）：
 
 1. 查看器模式（新增 rpgm-viewer/src/components/viewer/）
    —— 命令行传入文件即可直接看图，同目录翻页、缩放、平移。
@@ -37,10 +37,18 @@
       exe 内部图标由 build.rs 调 Windows SDK 的 rc.exe 编入 assets/app.ico。
       重新编译需要 vcvars 环境（否则跳过嵌入，程序照常运行）。
 
+8. 音乐播放器（2026-12-12）
+   —— 点音频立刻播放，主区域为居中播放器卡片（大标题、可拖动进度条、上一首/播放暂停/
+      下一首/停止、音量）；播放模式三选一（单曲循环 / 列表循环 / 单次播放），底部细条左侧
+      小图标可切换；点图片切回图片、音乐继续播放；网格里音频显示为 🎵 方块，双击播放；
+      播放列表为当前目录的音频（按文件名排序、不递归）；窗口固定按 1024×700 打开。
+      涉及 app.rs、main.rs、components/audio/{mod,ui}.rs、file_browser/ui.rs、viewer/{mod,ui}.rs。
+
 对应成品：
-  C:\Users\easya\Desktop\rpgm-viewer\RPGMViewer.exe
-  大小　：24,090,624 字节
-  SHA256：C0C04C02FB9BC7AA046FDD163659370EED3603A66A9240473EF9379211B79C6A
+  C:\Users\easya\Desktop\RPGMViewer\RPGMViewer.exe
+  大小　：24,151,552 字节
+  SHA256：2D7FDC9A9B6C43F651DE467B6DC009F976A57CABF2245FAF9F8C68C9C502B93C
+  （桌面成品文件夹现为 C:\Users\easya\Desktop\RPGMViewer，含 RPGMViewer.exe、使用说明.txt 与 源码\）
 
 注意：成品 exe 与这里的源码是同一版本；改源码重新编译后哈希会变化。
 
@@ -61,7 +69,7 @@ egui_logger\          日志窗口组件
 gitassets\            截图（viewer-mode.png / gallery-mode.png / main-window.png）
 README.md             本改版说明（中文）
 README.upstream.md    上游原始 README（备查）
-修改内容.patch        本次全部改动的补丁（22 个文件，含二进制）
+修改内容.patch        2026-12-10 版的改动补丁（22 个文件，含二进制）；不含 2026-12-12 的音乐播放器更新，当前源码以本目录文件为准
 构建工具\             本机使用的构建辅助脚本（不属于上游仓库）
   vendor.py           按 Cargo.lock 并行下载并解包全部依赖到本地 vendor 目录
   build.ps1           导入 vcvars64 环境后调用 cargo 编译

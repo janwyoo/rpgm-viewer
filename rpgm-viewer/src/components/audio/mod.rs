@@ -3,7 +3,10 @@ use rodio::{
     buffer::SamplesBuffer, source::Source,
 };
 use rpgm_enc::{Decrypter, FileExtension};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub mod ui;
 
@@ -13,6 +16,90 @@ pub struct TrackMetadata {
     pub duration: Duration,
 }
 
+/// What happens when the current track ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PlayMode {
+    /// Repeat the list forever (wrap from the last track to the first).
+    #[default]
+    RepeatAll,
+    /// Repeat the current track forever.
+    RepeatOne,
+    /// Play the current track once, then stay stopped.
+    PlayOnce,
+}
+
+impl PlayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayMode::RepeatAll => "🔁 列表循环",
+            PlayMode::RepeatOne => "🔂 单曲循环",
+            PlayMode::PlayOnce => "➡ 单次播放",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            PlayMode::RepeatAll => "🔁",
+            PlayMode::RepeatOne => "🔂",
+            PlayMode::PlayOnce => "➡",
+        }
+    }
+
+    /// Next mode, for the one-button cycle in the slim bar.
+    pub fn next(self) -> Self {
+        match self {
+            PlayMode::RepeatAll => PlayMode::RepeatOne,
+            PlayMode::RepeatOne => PlayMode::PlayOnce,
+            PlayMode::PlayOnce => PlayMode::RepeatAll,
+        }
+    }
+}
+
+/// One entry of the (very small) built-in playlist.
+#[derive(Clone, Debug)]
+pub struct PlaylistItem {
+    pub path: PathBuf,
+    pub name: String,
+}
+
+impl PlaylistItem {
+    fn new(path: PathBuf) -> Self {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        Self { path, name }
+    }
+}
+
+/// Extensions this player knows how to hand to the decoder (plain or encrypted).
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ogg" | "ogg_" | "rpgmvo" | "mp3" | "m4a" | "m4a_" | "rpgmvm"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Audio files directly inside `dir`, sorted by file name.
+pub fn collect_playlist_in(dir: &Path) -> Vec<PlaylistItem> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<PlaylistItem> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_audio_path(path))
+        .map(PlaylistItem::new)
+        .collect();
+    items.sort_by_key(|item| item.name.to_ascii_lowercase());
+    items
+}
+
 pub struct AudioState {
     _stream: Option<MixerDeviceSink>,
     player: Option<Player>,
@@ -20,6 +107,9 @@ pub struct AudioState {
     current_audio_name: Option<String>,
     current_metadata: TrackMetadata,
     volume: f32,
+    playlist: Vec<PlaylistItem>,
+    index: Option<usize>,
+    mode: PlayMode,
 }
 
 impl Default for AudioState {
@@ -38,6 +128,9 @@ impl AudioState {
             current_audio_name: None,
             current_metadata: TrackMetadata::default(),
             volume: 1.0,
+            playlist: Vec::new(),
+            index: None,
+            mode: PlayMode::default(),
         }
     }
 
@@ -58,7 +151,7 @@ impl AudioState {
         &mut self,
         filename: &str,
         raw: &[u8],
-        decrypter: &Decrypter,
+        decrypter: Option<&Decrypter>,
     ) -> Result<(), String> {
         self.stop_audio();
 
@@ -76,19 +169,19 @@ impl AudioState {
             .and_then(|e| e.to_str())
             .unwrap_or("");
 
-        let data = if let Some(ext) = FileExtension::from_str(ext_str) {
-            if ext.is_encrypted() {
+        let data = match FileExtension::from_str(ext_str) {
+            Some(ext) if ext.is_encrypted() => {
+                let decrypter = decrypter.ok_or_else(|| {
+                    "这个音频是加密的，请先在「加密设置」里填写密钥。".to_string()
+                })?;
                 let decrypted = decrypter
                     .decrypt(raw, ext)
                     .map_err(|e| format!("Failed to decrypt audio: {}", e))?;
                 decrypter
                     .restore_header(&decrypted, ext)
                     .map_err(|e| format!("Failed to restore audio header: {}", e))?
-            } else {
-                raw.to_vec()
             }
-        } else {
-            raw.to_vec()
+            _ => raw.to_vec(),
         };
 
         let cursor = std::io::Cursor::new(data);
@@ -126,6 +219,7 @@ impl AudioState {
         }
         self.current_audio_name = None;
         self.current_samples = None;
+        self.index = None;
     }
 
     pub fn pause_audio(&mut self) {
@@ -251,5 +345,172 @@ impl AudioState {
 
     pub fn is_audio_loaded(&self) -> bool {
         self.current_audio_name.is_some()
+    }
+
+    pub fn playlist(&self) -> &[PlaylistItem] {
+        &self.playlist
+    }
+
+    pub fn current_index(&self) -> Option<usize> {
+        self.index
+    }
+
+    /// Replace the playlist and start playing entry `start`.
+    pub fn play_playlist_from(
+        &mut self,
+        items: Vec<PlaylistItem>,
+        start: usize,
+        decrypter: Option<&Decrypter>,
+    ) -> Result<(), String> {
+        self.playlist = items;
+        self.play_index(start, decrypter)
+    }
+
+    /// Play one entry of the current playlist.
+    pub fn play_index(
+        &mut self,
+        index: usize,
+        decrypter: Option<&Decrypter>,
+    ) -> Result<(), String> {
+        let Some(item) = self.playlist.get(index).cloned() else {
+            return Err("播放列表是空的".to_string());
+        };
+        let raw = std::fs::read(&item.path)
+            .map_err(|err| format!("无法读取 {}：{err}", item.path.display()))?;
+        self.play_audio(&item.name, &raw, decrypter)?;
+        self.index = Some(index);
+        Ok(())
+    }
+
+    pub fn next(&mut self, decrypter: Option<&Decrypter>) {
+        if let Some(index) = self.index {
+            if index + 1 < self.playlist.len() {
+                if let Err(err) = self.play_index(index + 1, decrypter) {
+                    log::warn!("切换到下一首失败：{err}");
+                    self.stop_audio();
+                }
+            }
+        }
+    }
+
+    pub fn previous(&mut self, decrypter: Option<&Decrypter>) {
+        if let Some(index) = self.index {
+            if index > 0 {
+                if let Err(err) = self.play_index(index - 1, decrypter) {
+                    log::warn!("切换到上一首失败：{err}");
+                    self.stop_audio();
+                }
+            }
+        }
+    }
+
+    pub fn play_mode(&self) -> PlayMode {
+        self.mode
+    }
+
+    pub fn set_play_mode(&mut self, mode: PlayMode) {
+        self.mode = mode;
+    }
+
+    /// Called once per frame: act on the end of the current track.
+    pub fn tick(&mut self, decrypter: Option<&Decrypter>) {
+        let Some(index) = self.index else {
+            return;
+        };
+        let finished = self.player.as_ref().is_some_and(|player| player.empty());
+        if !finished {
+            return;
+        }
+
+        match self.mode {
+            PlayMode::RepeatOne => {
+                // Reuse the decoded samples instead of reading the file again.
+                if self.current_samples.is_some() {
+                    self.replay_current();
+                } else if let Err(err) = self.play_index(index, decrypter) {
+                    log::warn!("单曲循环失败：{err}");
+                    self.stop_audio();
+                }
+            }
+            PlayMode::RepeatAll => {
+                let next = if index + 1 < self.playlist.len() {
+                    index + 1
+                } else {
+                    0
+                };
+                if let Err(err) = self.play_index(next, decrypter) {
+                    log::warn!("列表循环失败：{err}");
+                    self.stop_audio();
+                }
+            }
+            PlayMode::PlayOnce => {
+                // Stay stopped at the end; ▶ replays this track.
+            }
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_modes_cycle() {
+        assert_eq!(PlayMode::default(), PlayMode::RepeatAll);
+        assert_eq!(PlayMode::RepeatAll.next(), PlayMode::RepeatOne);
+        assert_eq!(PlayMode::RepeatOne.next(), PlayMode::PlayOnce);
+        assert_eq!(PlayMode::PlayOnce.next(), PlayMode::RepeatAll);
+    }
+
+    #[test]
+    fn recognises_playable_extensions() {
+        assert!(is_audio_path(Path::new("a.ogg_")));
+        assert!(is_audio_path(Path::new("a.RPGMVO")));
+        assert!(is_audio_path(Path::new("a.ogg")));
+        assert!(!is_audio_path(Path::new("a.png_")));
+        assert!(!is_audio_path(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn collects_audio_files_sorted_by_name() {
+        let dir = std::env::temp_dir().join(format!("rpgm-playlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["b.ogg_", "A.rpgmvo", "notes.txt", "c.png_"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let items = collect_playlist_in(&dir);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["A.rpgmvo", "b.ogg_"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end check of the playback path: encrypted sample → key → plain
+    /// Ogg with a restored header → decodable by rodio.
+    #[test]
+    fn decrypts_and_decodes_the_sample_track() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rpgm-enc/tests/test_data/test.ogg_");
+        let Ok(raw) = std::fs::read(&sample) else {
+            return; // sample not checked out: nothing to verify
+        };
+
+        let ext = FileExtension::from_str("ogg_").expect("known extension");
+        let key = Decrypter::detect_key(&raw, ext).expect("sample key should be detectable");
+        let decrypter = Decrypter::new(Some(key));
+        let decrypted = decrypter.decrypt(&raw, ext).expect("decrypt");
+        let restored = decrypter
+            .restore_header(&decrypted, ext)
+            .expect("restore header");
+
+        assert!(restored.starts_with(b"OggS"), "restored header must be Ogg");
+
+        let decoder =
+            rodio::Decoder::try_from(std::io::Cursor::new(restored)).expect("decodable audio");
+        let samples: Vec<f32> = decoder.collect();
+        assert!(samples.len() > 1000, "should decode some audio");
     }
 }
