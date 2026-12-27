@@ -227,7 +227,7 @@ impl CryptManager {
         let mut errors = Vec::new();
 
         for entry in entries {
-            if !entry.is_folder && entry.is_encrypted {
+            if !entry.is_folder && entry.is_encrypted && !entry.is_lqa1 {
                 if let Err(e) = self.decrypt_image(&entry.path, file_browser) {
                     errors.push(format!("解密 {} 失败：{}", entry.path.display(), e));
                 }
@@ -305,6 +305,12 @@ impl CryptManager {
         path: &std::path::Path,
         file_browser: &mut FileBrowser,
     ) -> Result<(), String> {
+        if rpgm_enc::lqa1::is_lqa1_file(path) {
+            return Err(
+                "LQA1 素材由查看器自动解密读取，不需要也不支持标准 XOR 解密；请用「另存图片」或「批量另存」导出为 PNG。"
+                    .to_string(),
+            );
+        }
         let root = self.current_folder.clone().ok_or("尚未选择根目录")?;
         let crypt_settings = self.get_settings().ok_or("尚未初始化设置")?;
         let decrypt_path = crypt_settings
@@ -366,3 +372,4 @@ impl CryptManager {
         Ok(())
     }
 }
+

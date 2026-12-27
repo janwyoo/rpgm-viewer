@@ -32,7 +32,14 @@ impl DroppedFile {
                     } else if let Some(ext) = path.extension() {
                         trace!("Dropped file extension: {}", ext.to_string_lossy());
                         if let Some(ext_str) = ext.to_str() {
-                            if ["png", "jpg", "jpeg", "gif", "bmp", "webp", "png_", "rpgmvp"]
+                            if crate::components::video::is_video_path(&path) {
+                                // Let the app open it in the full right-hand
+                                // player on the next frame.
+                                file_browser.current_image = None;
+                                file_browser.pending_video = Some(path.to_path_buf());
+                            } else if [
+                                "png", "jpg", "jpeg", "gif", "bmp", "webp", "png_", "rpgmvp",
+                            ]
                                 .contains(&ext_str.to_lowercase().as_str())
                             {
                                 trace!("Scheduling image load for next frame");
@@ -45,3 +52,4 @@ impl DroppedFile {
         }
     }
 }
+

@@ -3,6 +3,10 @@ pub struct FileEntry {
     pub path: std::path::PathBuf,
     pub is_folder: bool,
     pub is_encrypted: bool,
+    /// True for the game-specific AES-256-GCM container. Such files are
+    /// also `is_encrypted`, but they must not be passed to the standard
+    /// RPG Maker XOR encrypt/decrypt actions.
+    pub is_lqa1: bool,
     #[serde(skip)]
     pub thumbnail: Option<egui::TextureHandle>,
     #[serde(skip)]
@@ -30,7 +34,8 @@ impl FileEntry {
                         if let Some(ext_str) = ext.to_str() {
                             if [
                                 "png", "png_", "rpgmvp", "m4a", "m4a_", "rpgmvm", "ogg", "ogg_",
-                                "rpgmvo", "jpg", "jpeg", "gif", "bmp", "webp",
+                                "rpgmvo", "jpg", "jpeg", "gif", "bmp", "webp", "wav", "flac",
+                                "webm", "mp4", "m4v", "mov", "mkv", "avi",
                             ]
                             .contains(&ext_str.to_lowercase().as_str())
                             {
@@ -81,7 +86,8 @@ impl FileEntry {
                         if let Some(ext_str) = ext.to_str() {
                             if [
                                 "png", "png_", "rpgmvp", "m4a", "m4a_", "rpgmvm", "ogg", "ogg_",
-                                "rpgmvo", "jpg", "jpeg", "gif", "bmp", "webp",
+                                "rpgmvo", "jpg", "jpeg", "gif", "bmp", "webp", "wav", "flac",
+                                "webm", "mp4", "m4v", "mov", "mkv", "avi",
                             ]
                             .contains(&ext_str.to_lowercase().as_str())
                             {
@@ -123,7 +129,8 @@ impl FileEntry {
                         if let Some(ext_str) = ext.to_str() {
                             if [
                                 "png", "png_", "rpgmvp", "m4a", "m4a_", "rpgmvm", "ogg", "ogg_",
-                                "rpgmvo", "jpg", "jpeg", "gif", "bmp", "webp",
+                                "rpgmvo", "jpg", "jpeg", "gif", "bmp", "webp", "wav", "flac",
+                                "webm", "mp4", "m4v", "mov", "mkv", "avi",
                             ]
                             .contains(&ext_str.to_lowercase().as_str())
                             {
@@ -159,9 +166,41 @@ impl FileEntry {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypted_video_folder_lists_movies_with_other_assets() {
+        let root = std::env::temp_dir().join(format!("rpgm-file-entry-videos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("gallery")).unwrap();
+        std::fs::write(root.join("sample.webm"), b"not-a-real-container").unwrap();
+        std::fs::write(root.join("song.ogg"), b"OggS").unwrap();
+        std::fs::write(root.join("readme.txt"), b"ignored").unwrap();
+        std::fs::write(root.join("gallery").join("clip.webm"), b"placeholder").unwrap();
+
+        // Root of a selected movies directory: folder + supported files, but
+        // the .webm is no longer silently filtered out of the list.
+        let direct = FileEntry::collect_entries(&root);
+        let names: Vec<String> = direct.iter().map(FileEntry::name).collect();
+        assert_eq!(names, vec!["gallery", "sample.webm", "song.ogg"]);
+        assert!(direct.iter().any(|entry| entry.name() == "sample.webm" && !entry.is_folder));
+
+        // Expanding the folder through the normal flat-tree helper exposes
+        // its nested movies too.
+        let expanded = vec![root.join("gallery")];
+        let flat = FileEntry::recursive_collect_entries_flat(&root, 0, &expanded);
+        let names: Vec<String> = flat.iter().map(FileEntry::name).collect();
+        assert!(names.contains(&"clip.webm".to_string()));
+        assert_eq!(flat.iter().filter(|entry| !entry.is_folder).count(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 impl FileEntry {
     pub fn new(path: std::path::PathBuf, is_folder: bool) -> Self {
-        let is_encrypted = if !is_folder {
+        let standard_encrypted = if !is_folder {
             path.extension().map_or(false, |ext| {
                 matches!(
                     ext.to_str().unwrap_or(""),
@@ -171,11 +210,16 @@ impl FileEntry {
         } else {
             false
         };
+        // Sniff the four-byte magic so a custom-encrypted `.png` is not
+        // mistaken for a plain picture by the full-interface file browser.
+        let is_lqa1 = !is_folder && rpgm_enc::lqa1::is_lqa1_file(&path);
+        let is_encrypted = standard_encrypted || is_lqa1;
 
         Self {
             path,
             is_folder,
             is_encrypted,
+            is_lqa1,
             thumbnail: None,
             nesting_level: 0,
         }
@@ -189,3 +233,4 @@ impl FileEntry {
             .to_string()
     }
 }
+

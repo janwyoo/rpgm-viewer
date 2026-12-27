@@ -56,12 +56,41 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(move |cc| {
             let mut app = rpgm_viewer::ImageViewerApp::new(cc);
-            if !full_ui {
-                match target {
-                    Some(ref path) if path.is_dir() => app.open_gallery(path.clone()),
-                    Some(ref path) => app.open_viewer(path.clone()),
-                    None => {}
+            match target {
+                Some(ref path) if path.is_dir() => {
+                    let has_top_level_video = std::fs::read_dir(path)
+                        .map(|entries| {
+                            entries.filter_map(Result::ok).any(|entry| {
+                                entry.path().is_file()
+                                    && rpgm_viewer::is_video_path(&entry.path())
+                            })
+                        })
+                        .unwrap_or(false);
+                    let is_movies = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("movies"));
+                    if full_ui || has_top_level_video || is_movies {
+                        // The game's movies directory always opens with the
+                        // left-hand file list and the right-hand video pane.
+                        app.open_directory_in_full_ui(path.clone(), &cc.egui_ctx);
+                    } else {
+                        app.open_gallery(path.clone(), &cc.egui_ctx);
+                    }
                 }
+                Some(ref path) if rpgm_viewer::is_video_path(path) => {
+                    // A .webm passed by Explorer always gets the full UI.
+                    app.open_video_in_full_ui(path, &cc.egui_ctx);
+                }
+                Some(ref path) if full_ui => {
+                    if rpgm_viewer::is_audio_path(path) {
+                        app.open_viewer(path.clone(), &cc.egui_ctx);
+                    } else {
+                        app.open_in_full_ui(path, &cc.egui_ctx);
+                    }
+                }
+                Some(ref path) => app.open_viewer(path.clone(), &cc.egui_ctx),
+                None => {}
             }
             Ok(Box::new(app))
         }),
@@ -114,3 +143,4 @@ fn main() {
         }
     });
 }
+

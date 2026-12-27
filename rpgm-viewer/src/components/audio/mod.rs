@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod ui;
+mod m4a;
 
 #[derive(Clone, Default)]
 pub struct TrackMetadata {
@@ -79,7 +80,7 @@ pub fn is_audio_path(path: &Path) -> bool {
         .map(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "ogg" | "ogg_" | "rpgmvo" | "mp3" | "m4a" | "m4a_" | "rpgmvm"
+                "ogg" | "ogg_" | "rpgmvo" | "mp3" | "m4a" | "m4a_" | "rpgmvm" | "wav" | "flac"
             )
         })
         .unwrap_or(false)
@@ -110,6 +111,11 @@ pub struct AudioState {
     playlist: Vec<PlaylistItem>,
     index: Option<usize>,
     mode: PlayMode,
+    /// Volume to restore when the speaker button toggles mute.
+    muted_volume: Option<f32>,
+    /// In-progress timeline drag preview while the actual player keeps going.
+    pub(crate) scrubbing: Option<Duration>,
+    fullscreen: bool,
 }
 
 impl Default for AudioState {
@@ -131,6 +137,9 @@ impl AudioState {
             playlist: Vec::new(),
             index: None,
             mode: PlayMode::default(),
+            muted_volume: None,
+            scrubbing: None,
+            fullscreen: false,
         }
     }
 
@@ -149,8 +158,8 @@ impl AudioState {
 
     pub fn play_audio(
         &mut self,
-        filename: &str,
-        raw: &[u8],
+        path: &Path,
+        raw: Vec<u8>,
         decrypter: Option<&Decrypter>,
     ) -> Result<(), String> {
         self.stop_audio();
@@ -164,25 +173,19 @@ impl AudioState {
             .as_ref()
             .ok_or("没有可用的音频输出设备，请授予音频权限。")?;
 
-        let ext_str = Path::new(filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-
-        let data = match FileExtension::from_str(ext_str) {
-            Some(ext) if ext.is_encrypted() => {
-                let decrypter = decrypter.ok_or_else(|| {
-                    "这个音频是加密的，请先在「加密设置」里填写密钥。".to_string()
-                })?;
-                let decrypted = decrypter
-                    .decrypt(raw, ext)
-                    .map_err(|e| format!("Failed to decrypt audio: {}", e))?;
-                decrypter
-                    .restore_header(&decrypted, ext)
-                    .map_err(|e| format!("Failed to restore audio header: {}", e))?
-            }
-            _ => raw.to_vec(),
-        };
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        // LQA1 is detected from the file's magic and decrypted with the path
+        // authenticated by AES-GCM. Standard RPG Maker encrypted audio keeps
+        // using the existing XOR backend. Plain WAV/FLAC/MP3/OGG/M4A passes
+        // through unchanged.
+        let data = crate::components::asset_io::decode_media_bytes(path, raw, decrypter)?;
+        // A few game M4As have their `moov` index at the end. They are valid
+        // AAC but rodio's in-memory probe needs the index first; reorder only
+        // for decoding and keep all other payloads byte-for-byte untouched.
+        let data = m4a::normalize_for_rodio(data);
 
         let cursor = std::io::Cursor::new(data);
         let decoder = Decoder::try_from(cursor)
@@ -204,11 +207,11 @@ impl AudioState {
 
         self.current_samples = Some((channels, sample_rate, samples));
         self.current_metadata = TrackMetadata {
-            filename: filename.to_string(),
+            filename: filename.clone(),
             duration,
         };
         self.player = Some(player);
-        self.current_audio_name = Some(filename.to_string());
+        self.current_audio_name = Some(filename);
 
         Ok(())
     }
@@ -220,6 +223,7 @@ impl AudioState {
         self.current_audio_name = None;
         self.current_samples = None;
         self.index = None;
+        self.scrubbing = None;
     }
 
     pub fn pause_audio(&mut self) {
@@ -309,6 +313,16 @@ impl AudioState {
         (pos / total).clamp(0.0, 1.0)
     }
 
+    /// Seek using an absolute position on the current track's timeline.
+    pub fn seek_to_duration(&mut self, target: Duration) {
+        let total = self.current_metadata.duration;
+        if total <= Duration::ZERO {
+            return;
+        }
+        let percent = (target.as_secs_f64() / total.as_secs_f64()).clamp(0.0, 1.0) as f32;
+        self.seek_to_percent(percent);
+    }
+
     pub fn get_current_time(&self) -> Duration {
         self.player
             .as_ref()
@@ -328,8 +342,87 @@ impl AudioState {
 
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
+        if self.volume > 0.001 {
+            self.muted_volume = None;
+        }
         if let Some(player) = &self.player {
             player.set_volume(self.volume);
+        }
+    }
+
+    /// Speaker-button behavior: mute to zero, then restore the preceding
+    /// audible level.  Dragging the volume slider calls `set_volume` directly
+    /// and clears the restore value when audible again.
+    pub fn toggle_mute(&mut self) {
+        if self.volume <= 0.001 {
+            let restore = self.muted_volume.take().unwrap_or(0.6).clamp(0.05, 1.0);
+            self.set_volume(restore);
+        } else {
+            self.muted_volume = Some(self.volume);
+            self.volume = 0.0;
+            if let Some(player) = &self.player {
+                player.set_volume(0.0);
+            }
+        }
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub fn set_fullscreen(&mut self, fullscreen: bool, ctx: &egui::Context) {
+        if self.fullscreen != fullscreen {
+            self.fullscreen = fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+        }
+    }
+
+    pub fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let next = !self.fullscreen;
+        self.set_fullscreen(next, ctx);
+    }
+
+    /// Keyboard controls for the full music pane, mirroring the video pane.
+    pub fn handle_shortcuts(&mut self, ctx: &egui::Context, decrypter: Option<&Decrypter>) {
+        if !self.is_audio_loaded() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (space, left, right, mute, fullscreen, escape) = ctx.input(|input| {
+            (
+                input.key_pressed(egui::Key::Space),
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::M),
+                input.key_pressed(egui::Key::F11),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        if escape {
+            if self.fullscreen {
+                self.set_fullscreen(false, ctx);
+            } else {
+                self.stop_audio();
+            }
+            return;
+        }
+        if space {
+            if self.is_playing() {
+                self.pause_audio();
+            } else {
+                self.resume_audio();
+            }
+        }
+        if left {
+            self.previous(decrypter);
+        }
+        if right {
+            self.next(decrypter);
+        }
+        if mute {
+            self.toggle_mute();
+        }
+        if fullscreen {
+            self.toggle_fullscreen(ctx);
         }
     }
 
@@ -377,7 +470,7 @@ impl AudioState {
         };
         let raw = std::fs::read(&item.path)
             .map_err(|err| format!("无法读取 {}：{err}", item.path.display()))?;
-        self.play_audio(&item.name, &raw, decrypter)?;
+        self.play_audio(&item.path, raw, decrypter)?;
         self.index = Some(index);
         Ok(())
     }
@@ -468,6 +561,8 @@ mod tests {
         assert!(is_audio_path(Path::new("a.ogg_")));
         assert!(is_audio_path(Path::new("a.RPGMVO")));
         assert!(is_audio_path(Path::new("a.ogg")));
+        assert!(is_audio_path(Path::new("a.wav")));
+        assert!(is_audio_path(Path::new("a.FLAC")));
         assert!(!is_audio_path(Path::new("a.png_")));
         assert!(!is_audio_path(Path::new("no_extension")));
     }
@@ -513,4 +608,29 @@ mod tests {
         let samples: Vec<f32> = decoder.collect();
         assert!(samples.len() > 1000, "should decode some audio");
     }
+
+    #[test]
+    fn speaker_mute_roundtrip_and_manual_volume_replacement() {
+        let mut state = AudioState::new();
+        state.set_volume(0.70);
+        state.toggle_mute();
+        assert_eq!(state.get_volume(), 0.0);
+        assert_eq!(state.muted_volume, Some(0.70));
+        state.toggle_mute();
+        assert!((state.get_volume() - 0.70).abs() < 1e-6);
+        assert_eq!(state.muted_volume, None);
+
+        // Dragging the slider while muted replaces the restored level.
+        state.toggle_mute();
+        state.set_volume(0.35);
+        assert!((state.get_volume() - 0.35).abs() < 1e-6);
+        assert_eq!(state.muted_volume, None);
+
+        // Zero volume behaves as muted, and the speaker button restores an
+        // audible fallback level when no previous value was stored.
+        state.set_volume(0.0);
+        state.toggle_mute();
+        assert!((state.get_volume() - 0.6).abs() < 1e-6);
+    }
 }
+

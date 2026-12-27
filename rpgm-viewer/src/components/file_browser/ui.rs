@@ -292,13 +292,11 @@ impl FileBrowser {
             && entry.thumbnail.is_none()
             && ui.is_rect_visible(row_response.response.rect)
         {
-            if let Some(decrypter) = crypt_manager.get_decrypter() {
-                self.thumbnail_cache.request_thumbnail(
-                    &entry.path,
-                    decrypter,
-                    ui_settings.get_thumbnail_compression_size(),
-                );
-            }
+            self.thumbnail_cache.request_thumbnail(
+                &entry.path,
+                crypt_manager.get_decrypter(),
+                ui_settings.get_thumbnail_compression_size(),
+            );
         }
     }
 
@@ -378,13 +376,21 @@ impl FileBrowser {
             }
         }
 
+        // LQA1 is decrypted transparently by the integrated backend, so show
+        // it like a viewable asset rather than as a locked standard MV file.
         let icon = if self.is_image_file(&entry.path) {
-            if entry.is_encrypted { "🔒" } else { "🖼" }
+            if entry.is_encrypted && !entry.is_lqa1 { "🔒" } else { "🖼" }
         } else if self.is_audio_file(&entry.path) {
-            if entry.is_encrypted {
+            if entry.is_encrypted && !entry.is_lqa1 {
                 "🔒🎵"
             } else {
                 "🎵"
+            }
+        } else if crate::components::video::is_video_path(&entry.path) {
+            if entry.is_encrypted && !entry.is_lqa1 {
+                "🔒🎬"
+            } else {
+                "🎬"
             }
         } else {
             "📄"
@@ -406,7 +412,7 @@ impl FileBrowser {
         path.extension().map_or(false, |ext| {
             matches!(
                 ext.to_str().unwrap_or(""),
-                "ogg" | "ogg_" | "rpgmvo" | "mp3" | "m4a" | "m4a_" | "rpgmvm"
+                "ogg" | "ogg_" | "rpgmvo" | "mp3" | "m4a" | "m4a_" | "rpgmvm" | "wav" | "flac"
             )
         })
     }
@@ -418,7 +424,13 @@ impl FileBrowser {
         crypt_manager: &mut CryptManager,
         audio: &mut AudioState,
     ) {
-        if self.is_audio_file(&entry.path) {
+        if crate::components::video::is_video_path(&entry.path) {
+            // Movies open in the right-hand player.  The visible file list is
+            // intentionally unchanged; only the click destination is routed.
+            self.current_image = None;
+            audio.stop_audio();
+            self.pending_video = Some(entry.path.clone());
+        } else if self.is_audio_file(&entry.path) {
             // Audio takes over the main area, so drop any picture being shown.
             self.current_image = None;
             let folder = entry
@@ -472,7 +484,20 @@ impl FileBrowser {
             ui.separator();
         }
 
-        if entry.is_encrypted {
+        if crate::components::video::is_video_path(&entry.path) {
+            ui.label(if entry.is_lqa1 {
+                "🎬 LQA1 加密视频：单击在右侧播放"
+            } else {
+                "🎬 视频：单击在右侧播放"
+            });
+            ui.separator();
+        } else if entry.is_lqa1 {
+            // LQA1 is read-only in the viewer: its AES-GCM nonce/tag and
+            // authentication path are handled automatically. The existing
+            // XOR "encrypt/decrypt" actions must never be offered here.
+            ui.label("🔓 LQA1：查看时自动解密");
+            ui.separator();
+        } else if entry.is_encrypted {
             if ui.button("解密").clicked() {
                 if let Err(e) = crypt_manager.decrypt_image(&entry.path, self) {
                     error!("Failed to decrypt {:?}: {}", entry.path, e);
@@ -575,3 +600,4 @@ impl FileBrowser {
         }
     }
 }
+

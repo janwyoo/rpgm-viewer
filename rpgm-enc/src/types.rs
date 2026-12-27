@@ -362,6 +362,21 @@ pub enum Error {
 
     #[error("Failed to detect encryption key")]
     KeyDetectionFailed,
+
+    #[error("LQA1 file is too short")]
+    Lqa1TooShort,
+
+    #[error("LQA1 key is not configured; set RPGMVIEWER_LQA1_KEY to 64 hexadecimal characters")]
+    Lqa1KeyUnavailable,
+
+    #[error("Not an LQA1 file")]
+    NotLqa1,
+
+    #[error("LQA1 authentication failed (wrong key, path, or modified data)")]
+    Lqa1AuthenticationFailed,
+
+    #[error("Cannot derive LQA1 path key (expected an img/, audio/ or movies/ directory in the path)")]
+    Lqa1PathUnavailable,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -393,3 +408,4 @@ fn ogg_crc32(data: &[u8]) -> u32 {
     }
     crc
 }
+

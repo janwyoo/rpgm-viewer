@@ -16,6 +16,11 @@ pub struct FileBrowser {
     search_results_cache: Option<(String, Vec<FileEntry>)>,
     #[serde(skip)]
     pub current_image: Option<(PathBuf, egui::TextureHandle)>,
+    /// A movie row was clicked; the application takes this request and opens
+    /// it in the right-hand video pane.  Keeping it as a pending action means
+    /// the file-list rendering itself does not need to know about playback.
+    #[serde(skip)]
+    pub pending_video: Option<PathBuf>,
     #[serde(skip)]
     thumbnail_cache: ThumbnailCache,
     #[serde(skip)]
@@ -43,6 +48,7 @@ impl Default for FileBrowser {
             search_query: String::new(),
             search_results_cache: None,
             current_image: None,
+            pending_video: None,
             entries_cache: None,
             last_update_time: None,
             last_expanded_state: Vec::new(),
@@ -91,3 +97,4 @@ impl FileBrowser {
         self.reset_cache();
     }
 }
+

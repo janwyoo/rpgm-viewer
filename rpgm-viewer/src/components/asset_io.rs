@@ -4,12 +4,75 @@
 use std::path::{Path, PathBuf};
 
 use log::debug;
-use rpgm_enc::{Decrypter, FileExtension, FileType};
+use rpgm_enc::{Decrypter, FileExtension};
 
 /// Decoded result of a single asset.
 pub enum Decoded {
     Image(image::DynamicImage),
     Audio,
+}
+
+/// Return the plaintext bytes of a supported image/audio asset.
+///
+/// This is the single place where the reader chooses a decryption backend:
+/// 1. `LQA1` is identified by its magic, not by the file name. The container
+///    uses AES-256-GCM and authenticates the asset's path.
+/// 2. Standard RPG Maker MV/MZ files keep using the existing XOR decrypter,
+///    either with the configured key or with a key detected from the header.
+/// 3. Already plain files are returned unchanged.
+///
+/// `configured` is the optional key from the full UI's encryption settings;
+/// viewer mode and gallery thumbnails simply pass `None` and still work for
+/// both LQA1 and auto-detectable MV/MZ assets.
+pub fn decode_media_bytes(
+    path: &Path,
+    data: Vec<u8>,
+    configured: Option<&Decrypter>,
+) -> Result<Vec<u8>, String> {
+    if rpgm_enc::lqa1::is_lqa1(&data) {
+        debug!("decode: decrypting LQA1 AES-256-GCM asset {:?}", path);
+        return rpgm_enc::lqa1::decrypt_for_path(&data, path).map_err(|err| {
+            format!(
+                "LQA1 解密失败：{err}"
+            )
+        });
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Some(file_ext) = FileExtension::from_str(&ext) else {
+        return Ok(data);
+    };
+    // As in the original Decrypter, M4A-family entries are already plain.
+    if !file_ext.is_encrypted()
+        || matches!(
+            file_ext,
+            FileExtension::M4A | FileExtension::M4A_ | FileExtension::RPGMVM
+        )
+    {
+        return Ok(data);
+    }
+
+    let detected;
+    let decrypter = match configured.filter(|decrypter| decrypter.key.is_some()) {
+        Some(configured) => configured,
+        None => {
+            let key = Decrypter::detect_key(&data, file_ext).ok_or_else(|| {
+                "未能从文件头识别出加密密钥（该文件可能用了自定义加密参数）".to_string()
+            })?;
+            detected = Decrypter::new(Some(key));
+            &detected
+        }
+    };
+    let content = decrypter
+        .decrypt(&data, file_ext)
+        .map_err(|err| format!("解密失败：{err}"))?;
+    Ok(decrypter
+        .restore_header(&content, file_ext)
+        .unwrap_or(content))
 }
 
 /// Read, decrypt (when needed) and decode one asset.
@@ -21,30 +84,14 @@ pub fn decode_asset(path: &Path) -> Result<Decoded, String> {
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let file_ext = FileExtension::from_str(&ext);
-
-    if let Some(file_ext) = file_ext {
-        if file_ext.get_file_type() == FileType::Audio {
-            return Ok(Decoded::Audio);
-        }
+    if matches!(
+        ext.as_str(),
+        "ogg" | "ogg_" | "rpgmvo" | "mp3" | "m4a" | "m4a_" | "rpgmvm" | "wav" | "flac"
+    ) {
+        return Ok(Decoded::Audio);
     }
 
-    let bytes = match file_ext.filter(|ext| ext.is_encrypted()) {
-        Some(file_ext) => {
-            debug!("decode: decrypting {:?} ({:?})", path, file_ext);
-            let key = Decrypter::detect_key(&data, file_ext).ok_or_else(|| {
-                "未能从文件头识别出加密密钥（该文件可能用了自定义加密参数）".to_string()
-            })?;
-            let decrypter = Decrypter::new(Some(key));
-            let content = decrypter
-                .decrypt(&data, file_ext)
-                .map_err(|err| format!("解密失败：{err}"))?;
-            decrypter
-                .restore_header(&content, file_ext)
-                .unwrap_or(content)
-        }
-        None => data,
-    };
+    let bytes = decode_media_bytes(path, data, None)?;
 
     image::load_from_memory(&bytes)
         .map(Decoded::Image)
@@ -264,4 +311,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+
 }

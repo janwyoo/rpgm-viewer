@@ -1,0 +1,46 @@
+RPGMViewer 内置开源解码组件说明
+================================
+
+从最终版开始，成品目录不再附带独立的 ffmpeg.exe。RPGMViewer.exe 自身已经内置了完整的
+开源 FFmpeg 可执行镜像（编译期 include_bytes! 写入 PE 只读数据区），分发时只需一个 exe。
+
+内嵌的原始构建（未修改）
+------------------------
+名称：FFmpeg 9.0.2-essentials_build-www.gyan.dev
+原始可执行大小：105,423,872 字节
+SHA-256：3256173F3F8BFFD7DF12227C68ADF68025EDB1832273A9530688A7BB1ED8EDEC
+原始字节也保存在“源码\ffmpeg.exe”，只供重新编译时嵌入使用；运行时不需要它。
+
+首次使用时的运行时缓存
+----------------------
+FFmpeg 是独立可执行文件，Windows 不允许直接从 exe 的资源区执行它。因此 RPGMViewer 在首次
+需要解码时会把内嵌的原始字节释放到用户缓存：
+  %LOCALAPPDATA%\RPGMViewer\codec\ffmpeg-9.0.2-3256173f.exe   （105,423,872字节）
+之后视频、音频和网格缩略图的所有后台线程复用这一份；不是每次启动都写。若该位置被权限
+策略限制，会依次尝试 %TEMP%\RPGMViewer-codec 以及 exe 同目录的隐藏目录 .rpgmviewer-codec；
+也可用环境变量 RPGMVIEWER_CACHE_DIR 指定缓存目录。缓存只有解码器，不包含任何游戏明文。
+
+如何被调用
+----------
+RPGMViewer 通过 CREATE_NO_WINDOW 子进程调用该解码器，不弹出控制台窗口、不联网、不安装服务，
+不使用其编码器或网络功能。对 LQA1 文件，先由 RPGMViewer 自己的 Rust AES-256-GCM 后端在内存
+中认证解密，仅普通 WebM 明文经匿名 stdin 管道输入 FFmpeg；FFmpeg stdout 返回 RGBA 原始帧。
+它用于 VP8/VP9 视频解码、缩放/像素格式转换、Opus 音轨解码为 PCM。网格缩略图同样走这条
+内存解密→解码路径，取片长中点的一帧，不生成明文临时文件。FFmpeg 不接收 LQA1 密钥。
+
+主要编译配置（ffmpeg -version）
+--------------------------------
+  --enable-gpl --enable-version3 --enable-static --enable-libvpx --enable-libopus
+  --enable-libx264 --enable-libx265 --enable-libaom
+并包含 FFmpeg 的 libavcodec / libavformat / libavutil / libswscale 等组件。
+
+开源、来源、许可
+----------------
+FFmpeg 项目主页与源码：https://ffmpeg.org/
+Windows 构建及相关源代码：https://www.gyan.dev/ffmpeg/builds/
+构建发布页：https://github.com/GyanD/codexffmpeg/releases
+该 essentials 构建按 GPL version 3 分发：https://www.gnu.org/licenses/gpl-3.0.txt
+
+FFmpeg 是独立开源程序，其 GPLv3 条款不等同于也不改变 RPGMViewer 自身代码的许可
+（后者见“源码\LICENSE”）。本说明不表示原作者对 RPGMViewer 的背书。
+

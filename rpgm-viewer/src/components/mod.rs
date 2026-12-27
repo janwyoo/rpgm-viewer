@@ -7,4 +7,6 @@ pub mod file_browser;
 pub mod image_viewer;
 pub mod logger;
 pub mod ui_settings;
+pub mod video;
 pub mod viewer;
+

@@ -83,33 +83,19 @@ impl ThumbnailCache {
             Ok(file_data) => {
                 trace!("File successfully read: {} bytes", file_data.len());
 
-                let ext_str = task.path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                let ext = rpgm_enc::FileExtension::from_str(ext_str);
-
-                let image_data = if let Some(ext) = ext {
-                    if ext.is_encrypted() {
-                        trace!("File is encrypted, performing decryption");
-                        match task.decrypter.decrypt(&file_data, ext) {
-                            Ok(content) => {
-                                trace!("Decryption successful: {} bytes", content.len());
-                                match task.decrypter.restore_header(&content, ext) {
-                                    Ok(restored) => restored,
-                                    Err(_) => content,
-                                }
-                            }
-                            Err(e) => {
-                                error!("Error during decryption: {:?}, {:?}", path, e);
-                                return ThumbnailResult {
-                                    path,
-                                    texture_data: None,
-                                };
-                            }
-                        }
-                    } else {
-                        file_data
+                let image_data = match crate::components::asset_io::decode_media_bytes(
+                    &task.path,
+                    file_data,
+                    Some(task.decrypter.as_ref()),
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        error!("Unable to prepare thumbnail for {:?}: {}", path, err);
+                        return ThumbnailResult {
+                            path,
+                            texture_data: None,
+                        };
                     }
-                } else {
-                    file_data
                 };
 
                 match image::load_from_memory(&image_data) {
@@ -157,7 +143,7 @@ impl ThumbnailCache {
     pub fn request_thumbnail(
         &mut self,
         path: &Path,
-        decrypter: &rpgm_enc::Decrypter,
+        decrypter: Option<&rpgm_enc::Decrypter>,
         compression_size: u32,
     ) {
         if self.is_pending(path) || self.failed_loads.contains(path) {
@@ -171,7 +157,10 @@ impl ThumbnailCache {
             let sender = channels.sender.clone();
             self.mark_pending(path.to_path_buf());
 
-            let decrypter_arc = Arc::new(decrypter.clone());
+            // LQA1 and plain images need no RPG Maker XOR key. A default
+            // decrypter is simply unused for those files; standard encrypted
+            // assets still receive the configured key when one exists.
+            let decrypter_arc = Arc::new(decrypter.cloned().unwrap_or_default());
             let task = ThumbnailTask {
                 path: path.to_path_buf(),
                 decrypter: decrypter_arc,
@@ -339,3 +328,4 @@ impl ThumbnailCache {
         );
     }
 }
+

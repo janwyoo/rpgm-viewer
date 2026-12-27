@@ -1,125 +1,30 @@
-RPGM 素材查看器（RPGM Viewer）源码备份
-================================
+RPGM 素材查看器源码包
+======================
 
-备份时间：2026-12-12（含网格浏览功能与音乐播放器；2026-12-10 首版见 Release v2026-12-10 / v2026-12-10-2）
-上游项目：https://github.com/charl1e7/rpgm-viewer
-上游版本：v1.0.0-beta4（HEAD commit 380b2a8 "fix build in actions"）
-许可证　：Apache-2.0（见根目录 LICENSE）
+本压缩包包含 RPGM 素材查看器当前源码、Rust 依赖锁定文件、Windows 构建脚本、应用图标和编译期内嵌用的 FFmpeg 输入。成品运行不需要单独的 FFmpeg 文件。LQA1 密钥通过运行环境配置，不随源码包分发。
 
-
-一、这是什么
-------------
-这是桌面程序「RPGMViewer.exe」对应的完整源码工作副本，包含以下本地改动（第 8 项为 2026-12-12 新增）：
-
-1. 查看器模式（新增 rpgm-viewer/src/components/viewer/）
-   —— 命令行传入文件即可直接看图，同目录翻页、缩放、平移。
-2. 网格浏览模式（同一模块）
-   —— 传入文件夹或点顶部「网格浏览…」按钮，整窗平铺解密后的缩略图，
-      后台线程生成缩略图，单击任意一张进入单图，Esc 返回网格。
-3. 中文字体（rpgm-viewer/src/theme.rs）
-   —— 启动时加载系统 CJK 字体，避免中文文件名显示成方框。
-4. 界面汉化（app.rs、各 components/*/ui.rs、crypt_manager/mod.rs）
-   —— 76 处界面文案与错误提示翻译为简体中文。
-
-5. 启动不保留历史（默认行为）
-   —— 界面设置里新增「启动时恢复上次打开的文件夹」，默认关闭；
-      关闭时每次启动都是空白状态，且保存状态时不会把目录路径/密钥写进配置文件。
-
-6. 导出与交互改进
-   —— 新增「另存图片」「批量另存」（解密导出为 PNG，批量走后台线程、不覆盖同名文件）；
-      网格浏览复用完整界面已打开的目录；网格进入单图后可用鼠标右键返回。
-      网格支持资源管理器式多选：单击选中、Ctrl 加选、Shift 连选、Alt+A 全选，
-      「另存所选 (N)」按选择导出 PNG。
-
-7. 应用图标
-   —— 替换为新的 6 尺寸图标（16/32/48/64/128/256）：
-      窗口图标取 assets/icon-256.png；文件关联图标用 viewer.ico；
-      exe 内部图标由 build.rs 调 Windows SDK 的 rc.exe 编入 assets/app.ico。
-      重新编译需要 vcvars 环境（否则跳过嵌入，程序照常运行）。
-
-8. 音乐播放器（2026-12-12）
-   —— 点音频立刻播放，主区域为居中播放器卡片（大标题、可拖动进度条、上一首/播放暂停/
-      下一首/停止、音量）；播放模式三选一（单曲循环 / 列表循环 / 单次播放），底部细条左侧
-      小图标可切换；点图片切回图片、音乐继续播放；网格里音频显示为 🎵 方块，双击播放；
-      播放列表为当前目录的音频（按文件名排序、不递归）；窗口固定按 1024×700 打开。
-      涉及 app.rs、main.rs、components/audio/{mod,ui}.rs、file_browser/ui.rs、viewer/{mod,ui}.rs。
-
-对应成品：
-  C:\Users\easya\Desktop\RPGMViewer\RPGMViewer.exe
-  大小　：24,151,552 字节
-  SHA256：2D7FDC9A9B6C43F651DE467B6DC009F976A57CABF2245FAF9F8C68C9C502B93C
-  （桌面成品文件夹现为 C:\Users\easya\Desktop\RPGMViewer，含 RPGMViewer.exe、使用说明.txt 与 源码\）
-
-注意：成品 exe 与这里的源码是同一版本；改源码重新编译后哈希会变化。
-
-
-二、目录说明
-------------
-Cargo.toml            workspace 定义（成员：rpgm-viewer / rpgm-enc / egui_logger）
-rpgm-enc\             加解密库（MV/MZ、PNG/Ogg/M4A、密钥推导）
-rpgm-viewer\          主程序（Rust + egui）
-  src\main.rs         入口与命令行参数（文件 / 文件夹 / --full）
-  src\app.rs          应用状态、两种界面模式切换、打开网格
-  src\theme.rs        主题 + CJK 字体加载
-  src\components\
-    viewer\           本改版新增：单图查看器 + 网格浏览（mod.rs 状态与解码，ui.rs 界面）
-    file_browser\ file_entry / thumbnail_cache / ui（含汉化）
-    crypt_manager\ crypt_settings\ image_viewer\ audio\ logger\ ui_settings\
-egui_logger\          日志窗口组件
-gitassets\            截图（viewer-mode.png / gallery-mode.png / main-window.png）
-README.md             本改版说明（中文）
-README.upstream.md    上游原始 README（备查）
-修改内容.patch        2026-12-10 版的改动补丁（22 个文件，含二进制）；不含 2026-12-12 的音乐播放器更新，当前源码以本目录文件为准
-构建工具\             本机使用的构建辅助脚本（不属于上游仓库）
-  vendor.py           按 Cargo.lock 并行下载并解包全部依赖到本地 vendor 目录
-  build.ps1           导入 vcvars64 环境后调用 cargo 编译
-  localize.py         汉化替换脚本（精确匹配 + 出现次数校验）
-  make_testdata.py    生成 .png_ / .rpgmvp 测试素材
-  cargo-config.example.toml  离线构建用的 .cargo/config.toml 示例
-
-已排除：target\（约 1.9 GB 的编译中间产物），重新编译会自动生成。
-已包含：.git\（约 1.6 MB，含上游提交历史，可直接 git diff / git log）。
-
-
-三、构建方法
-------------
-前置：Rust 1.85 以上（edition 2024）；Windows 需要 MSVC 工具链 + Windows SDK。
-
-【常规构建】能正常访问 crates.io 的机器：
-    cd rpgm-viewer-源码
-    cargo build --release
-    产物：target\release\rpgm-viewer.exe
-
-【离线构建】像本机这样 Windows schannel TLS 不可用时：
-    1) 复制构建工具\cargo-config.example.toml 到本备份目录下的 .cargo\config.toml，
-       并把 directory 改成 vendor 目录的绝对路径；
-    2) 准备依赖（需要能联网的 Python）：
-           python 构建工具\vendor.py
-       （脚本默认工作区路径写死，使用前把文件里的 WORKSPACE / LOCK 改成当前路径）
-    3) 编译（自动导入 vcvars64）：
-           powershell -ExecutionPolicy Bypass -File 构建工具\build.ps1
-       （同样需要把 build.ps1 里的 $Workspace 改成当前目录）
-
-
-四、补丁用法
-------------
-如果上游发布了新版本，想在干净的上游代码上重放本改版：
-
-    git clone https://github.com/charl1e7/rpgm-viewer.git upstream
-    cd upstream
-    git apply --check "..\修改内容.patch"     # 先检查能否干净应用
-    git apply "..\修改内容.patch"
-
-补丁包含新增文件与截图（用了 --binary），可以完整还原本改版。
-已验证：在干净的上游 HEAD 上 --check 与应用均通过，除 .git 内部文件外，
-工作树内容与备份完全一致（换行符按 git 配置归一）。
-
-
-五、其它
+目录说明
 --------
-- 成品 exe 未做代码签名，首次运行可能触发 SmartScreen「未知发布者」，选择「仍要运行」。
-- 程序不写系统目录、不装服务、不设开机启动；文件关联只在
-  HKEY_CURRENT_USER\Software\Classes 下（可用桌面文件夹里的「卸载.cmd」移除）。
-- 资源管理器里 .png_ 仍显示空白图标：真实缩略图需要单独的 COM 缩略图扩展，
-  本备份未包含；应用内请用网格浏览模式查看。
-- 请只对合法拥有的游戏资源使用本工具；解密素材的版权归原游戏作者所有。
+- rpgm-viewer\       桌面应用
+- rpgm-enc\          RPG Maker 素材解密与格式处理库
+- egui_logger\       日志界面组件
+- gitassets\         README 截图
+- 构建工具\          Windows 构建与本地化辅助脚本
+- ffmpeg.exe          编译时嵌入的 Windows 解码器输入
+
+构建
+----
+需要 Rust stable 1.85 或更新版本，以及 Windows MSVC 工具链和 Windows SDK。
+
+    cargo build --release -p rpgm-viewer
+
+构建结果位于 rpgm-viewer\target\release\rpgm-viewer.exe。将成品命名为 RPGMViewer.exe 即可运行。
+源码包内的 ffmpeg.exe 是编译期输入；最终应用会在首次需要解码时将其释放到用户缓存目录。
+
+需要处理 LQA1 素材时，请在启动程序的环境中设置 RPGMVIEWER_LQA1_KEY，值为 64 个十六进制字符。不要把密钥提交到仓库。
+
+许可
+----
+项目源码使用 Apache-2.0，详见 LICENSE。FFmpeg 的来源和许可说明见成品包中的 FFmpeg-开源说明.txt。
+
+

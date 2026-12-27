@@ -30,6 +30,15 @@ pub enum ViewerAction {
     OpenFull(PathBuf),
     /// Leave viewer mode, open the folder and start playing this audio file.
     PlayAudio(PathBuf),
+    /// Leave viewer mode, open the folder and play this encrypted movie in
+    /// the full interface's right-hand player.  The list follows the grid
+    /// movie order so previous/next continue where the grid left off.
+    PlayVideo {
+        path: PathBuf,
+        playlist: Vec<PathBuf>,
+        /// Folder shown by the gallery; the full UI returns to the same root.
+        folder: PathBuf,
+    },
     /// Save the currently shown picture as PNG.
     SaveImage(PathBuf),
     /// Save every picture in this list as PNG into a folder.
@@ -62,7 +71,7 @@ pub(crate) struct ThumbJob {
 type ThumbPayload = Option<(usize, usize, Vec<u8>)>;
 
 const THUMB_MAX_W: u32 = 160;
-const THUMB_MAX_H: u32 = 72;
+const THUMB_MAX_H: u32 = 90;
 
 /// Decoded result of a single asset.
 use crate::components::asset_io::{decode_asset, Decoded};
@@ -77,14 +86,33 @@ fn spawn_thumbnail_worker() -> (mpsc::Sender<ThumbJob>, mpsc::Receiver<(usize, T
         .name("viewer-thumbnails".to_owned())
         .spawn(move || {
             while let Ok(job) = job_rx.recv() {
-                let payload = match decode_asset(&job.path) {
-                    Ok(Decoded::Image(image)) => {
-                        let thumb = image.thumbnail(THUMB_MAX_W, THUMB_MAX_H);
-                        let rgba = thumb.to_rgba8();
-                        let (width, height) = rgba.dimensions();
-                        Some((width as usize, height as usize, rgba.into_raw()))
+                let payload = if crate::components::video::is_video_path(&job.path) {
+                    // The thumbnail worker now also drives the embedded
+                    // decoder: LQA1 is decrypted in memory, FFmpeg returns a
+                    // small RGBA preview frame (20% into the clip).
+                    match crate::components::video::video_thumbnail(
+                        &job.path,
+                        THUMB_MAX_W,
+                        THUMB_MAX_H,
+                    ) {
+                        Ok((width, height, pixels)) => {
+                            Some((width as usize, height as usize, pixels))
+                        }
+                        Err(err) => {
+                            warn!("viewer: video thumbnail {:?} -> {}", job.path, err);
+                            None
+                        }
                     }
-                    _ => None,
+                } else {
+                    match decode_asset(&job.path) {
+                        Ok(Decoded::Image(image)) => {
+                            let thumb = image.thumbnail(THUMB_MAX_W, THUMB_MAX_H);
+                            let rgba = thumb.to_rgba8();
+                            let (width, height) = rgba.dimensions();
+                            Some((width as usize, height as usize, rgba.into_raw()))
+                        }
+                        _ => None,
+                    }
                 };
                 if result_tx.send((job.index, payload)).is_err() {
                     break;
@@ -184,7 +212,7 @@ impl ViewerSession {
     /// Open a folder: start in the tiled gallery.
     pub fn from_folder(folder: PathBuf) -> Self {
         let mut session = Self::init(folder, 128.0);
-        session.siblings = Self::collect_in_dir(&session.path, true);
+        session.siblings = Self::collect_gallery(&session.path);
         session.folder = session.path.clone();
         session.screen = Screen::Gallery;
         session.focus = 0;
@@ -236,7 +264,9 @@ impl ViewerSession {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 IMAGE_EXTS.contains(&ext.as_str())
-                    || (include_audio && AUDIO_EXTS.contains(&ext.as_str()))
+                    || (include_audio
+                        && (AUDIO_EXTS.contains(&ext.as_str())
+                            || crate::components::video::is_video_path(candidate)))
             })
             .collect();
 
@@ -246,6 +276,68 @@ impl ViewerSession {
             natural_cmp(&a_name.unwrap_or_default(), &b_name.unwrap_or_default())
         });
 
+        files
+    }
+
+    /// Gallery listing: direct images/audio/video plus encrypted videos below
+    /// subdirectories.  The latter makes one gallery over `www\movies` show
+    /// all 213 clips instead of only the single file at the root.  Images and
+    /// audio keep their previous direct-folder semantics.
+    fn collect_gallery(root: &Path) -> Vec<PathBuf> {
+        let mut files = Self::collect_in_dir(root, true);
+        let mut nested_videos = Vec::new();
+        fn visit(dir: &Path, nested: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut folders = Vec::new();
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.is_file()
+                    && crate::components::video::is_video_path(&path)
+                {
+                    nested.push(path);
+                }
+            }
+            folders.sort_by_key(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            });
+            for folder in folders {
+                visit(&folder, nested);
+            }
+        }
+        let mut subfolders = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.filter_map(Result::ok) {
+                if entry.path().is_dir() {
+                    subfolders.push(entry.path());
+                }
+            }
+        }
+        subfolders.sort_by_key(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        });
+        for subfolder in subfolders {
+            visit(&subfolder, &mut nested_videos);
+        }
+        nested_videos.sort_by(|a, b| {
+            let a = a
+                .strip_prefix(root)
+                .unwrap_or(a)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let b = b
+                .strip_prefix(root)
+                .unwrap_or(b)
+                .to_string_lossy()
+                .replace('\\', "/");
+            natural_cmp(&a, &b)
+        });
+        files.extend(nested_videos);
         files
     }
 
@@ -443,7 +535,7 @@ impl ViewerSession {
         let Ok(folder) = std::fs::canonicalize(&folder) else {
             return;
         };
-        self.siblings = Self::collect_in_dir(&folder, false);
+        self.siblings = Self::collect_gallery(&folder);
         self.folder = folder.clone();
         self.path = folder;
         self.screen = Screen::Gallery;
@@ -626,3 +718,4 @@ mod tests {
         assert_eq!(session.selected_sources().len(), 1, "audio is skipped");
     }
 }
+

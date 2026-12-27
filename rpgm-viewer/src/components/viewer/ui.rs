@@ -84,7 +84,7 @@ impl ViewerSession {
                 }
             }
             if open {
-                self.open_single(self.focus);
+                self.activate_index(self.focus);
             }
         }
 
@@ -97,6 +97,34 @@ impl ViewerSession {
         if smaller {
             self.tile_size = (self.tile_size / 1.2).max(72.0);
         }
+    }
+
+    /// Activate a gallery tile with the mouse or Enter.  Audio and encrypted
+    /// video leave the lightweight gallery for their full-interface players;
+    /// images continue to open in the zoomable single-picture screen.
+    fn activate_index(&mut self, index: usize) {
+        let Some(path) = self.siblings.get(index).cloned() else {
+            return;
+        };
+        if crate::components::audio::is_audio_path(&path) {
+            self.action = Some(ViewerAction::PlayAudio(path));
+            return;
+        }
+        if crate::components::video::is_video_path(&path) {
+            let playlist = self
+                .siblings
+                .iter()
+                .filter(|candidate| crate::components::video::is_video_path(candidate))
+                .cloned()
+                .collect();
+            self.action = Some(ViewerAction::PlayVideo {
+                path,
+                playlist,
+                folder: self.folder.clone(),
+            });
+            return;
+        }
+        self.open_single(index);
     }
 
     fn draw_gallery(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -137,12 +165,18 @@ impl ViewerSession {
             })
             .collect();
 
-        // Audio shares the grid with pictures; it gets a note icon instead of a
-        // thumbnail and starts playing when opened.
+        // Audio and encrypted video share the grid with pictures.  Audio gets
+        // a note icon; videos get a real first-frame thumbnail from the
+        // embedded FFmpeg and a small play badge.
         let audio: Vec<bool> = self
             .siblings
             .iter()
             .map(|path| crate::components::audio::is_audio_path(path))
+            .collect();
+        let video: Vec<bool> = self
+            .siblings
+            .iter()
+            .map(|path| crate::components::video::is_video_path(path))
             .collect();
 
         let focus = self.focus;
@@ -213,11 +247,35 @@ impl ViewerSession {
                                     painter.text(
                                         inner.center(),
                                         Align2::CENTER_CENTER,
-                                        if audio[index] { "🎵" } else { "…" },
+                                        if audio[index] {
+                                            "🎵"
+                                        } else if video[index] {
+                                            "▶"
+                                        } else {
+                                            "…"
+                                        },
                                         FontId::proportional(16.0),
                                         Color32::from_gray(110),
                                     );
                                 }
+                            }
+
+                            if video[index] {
+                                let badge = inner.right_bottom() - Vec2::splat(14.0);
+                                painter.circle_filled(
+                                    badge,
+                                    10.5,
+                                    Color32::from_rgba_unmultiplied(8, 12, 18, 205),
+                                );
+                                painter.add(egui::Shape::convex_polygon(
+                                    vec![
+                                        badge + Vec2::new(-3.0, -5.2),
+                                        badge + Vec2::new(5.6, 0.0),
+                                        badge + Vec2::new(-3.0, 5.2),
+                                    ],
+                                    Color32::from_rgb(0x60, 0xCD, 0xFF),
+                                    egui::Stroke::NONE,
+                                ));
                             }
 
                             painter.text(
@@ -242,6 +300,11 @@ impl ViewerSession {
                                 } else if shift {
                                     // Shift+click selects a range.
                                     self.select_range_to(index);
+                                } else if video[index] {
+                                    // A movie tile behaves like a play button:
+                                    // one click hands it to the right-hand
+                                    // player (no second click / Enter needed).
+                                    clicked = Some(index);
                                 } else if is_selected && self.selection_len() == 1 {
                                     // Clicking the only selected tile again opens it.
                                     clicked = Some(index);
@@ -263,18 +326,14 @@ impl ViewerSession {
                 }
             });
 
-        let image_indices: Vec<usize> = visible
+        let thumbnail_indices: Vec<usize> = visible
             .into_iter()
             .filter(|index| !audio.get(*index).copied().unwrap_or(false))
             .collect();
-        self.request_thumbnails(&image_indices);
+        self.request_thumbnails(&thumbnail_indices);
 
         if let Some(index) = clicked {
-            if audio.get(index).copied().unwrap_or(false) {
-                self.action = Some(ViewerAction::PlayAudio(self.siblings[index].clone()));
-                return;
-            }
-            self.open_single(index);
+            self.activate_index(index);
             return;
         }
 
@@ -290,6 +349,7 @@ impl ViewerSession {
         let mut close = false;
 
         let selected_count = self.selection_len();
+        let selected_images = self.selected_sources().len();
         let info = format!(
             "{}   共 {} 个   已选 {}",
             self.folder_name(),
@@ -322,7 +382,7 @@ impl ViewerSession {
                             ui.label(egui::RichText::new(info).monospace());
                             if ui
                                 .small_button("全选 (Alt+A)")
-                                .on_hover_text("选中这个文件夹里的所有图片")
+                                .on_hover_text("选中网格里的所有图片、音频和视频")
                                 .clicked()
                             {
                                 self.select_all();
@@ -330,8 +390,8 @@ impl ViewerSession {
                             ui.separator();
                             if ui
                                 .add_enabled(
-                                    selected_count > 0,
-                                    egui::Button::new(format!("另存所选 ({selected_count})")),
+                                    selected_images > 0,
+                                    egui::Button::new(format!("另存所选 ({selected_images})")),
                                 )
                                 .on_hover_text("把选中的图片解密后另存为 PNG")
                                 .clicked()
@@ -689,3 +749,4 @@ fn truncate_name(name: &str, max_chars: usize) -> String {
     shortened.push('…');
     shortened
 }
+

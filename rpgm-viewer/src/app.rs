@@ -11,6 +11,7 @@ use crate::components::file_browser::FileBrowser;
 use crate::components::image_viewer::ImageViewer;
 use crate::components::logger;
 use crate::components::ui_settings::UiSettings;
+use crate::components::video::{self, VideoState};
 use crate::components::viewer::{ViewerAction, ViewerSession};
 use crate::theme;
 use egui::Panel;
@@ -31,6 +32,8 @@ pub struct ImageViewerApp {
     export_report: Option<asset_io::ExportReport>,
     #[serde(skip)]
     audio: AudioState,
+    #[serde(skip)]
+    video: VideoState,
 }
 
 impl ImageViewerApp {
@@ -40,6 +43,7 @@ impl ImageViewerApp {
         if let Some(storage) = cc.storage {
             let mut app: Self = eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default();
             app.audio = AudioState::new();
+            app.video = VideoState::default();
             if !app.ui_settings.keep_history {
                 app.clear_session();
             }
@@ -48,6 +52,7 @@ impl ImageViewerApp {
 
         let mut app = Self::default();
         app.audio = AudioState::new();
+        app.video = VideoState::default();
         app
     }
 
@@ -56,16 +61,22 @@ impl ImageViewerApp {
     /// This is what runs when the executable is started with a file argument
     /// (e.g. double-clicking an encrypted asset in Explorer). Audio files skip
     /// the viewer and start playing in the full UI instead.
-    pub fn open_viewer(&mut self, path: PathBuf) {
+    pub fn open_viewer(&mut self, path: PathBuf, ctx: &egui::Context) {
         if crate::components::audio::is_audio_path(&path) {
-            self.play_audio_in_full_ui(&path);
+            self.play_audio_in_full_ui(&path, ctx);
+            return;
+        }
+        if video::is_video_path(&path) {
+            self.open_video_in_full_ui(&path, ctx);
             return;
         }
         self.viewer = Some(ViewerSession::from_file(path));
     }
 
     /// Open the full UI rooted at `path`'s folder and start playing it.
-    fn play_audio_in_full_ui(&mut self, path: &Path) {
+    fn play_audio_in_full_ui(&mut self, path: &Path, ctx: &egui::Context) {
+        self.video.close(ctx);
+        self.audio.set_fullscreen(false, ctx);
         let folder = path
             .parent()
             .map(Path::to_path_buf)
@@ -91,8 +102,73 @@ impl ImageViewerApp {
     }
 
     /// Open a folder in the Explorer-like gallery grid.
-    pub fn open_gallery(&mut self, folder: PathBuf) {
+    pub fn open_gallery(&mut self, folder: PathBuf, ctx: &egui::Context) {
+        self.video.close(ctx);
+        self.audio.stop_audio();
+        self.audio.set_fullscreen(false, ctx);
         self.viewer = Some(ViewerSession::from_folder(folder));
+    }
+
+    /// Open a folder in the full browser UI without entering the image-only
+    /// gallery.  Used for the game's `movies` directory and `--full`.
+    pub fn open_directory_in_full_ui(&mut self, folder: PathBuf, ctx: &egui::Context) {
+        self.video.close(ctx);
+        self.audio.stop_audio();
+        self.audio.set_fullscreen(false, ctx);
+        self.viewer = None;
+        self.file_browser.current_image = None;
+        self.file_browser.pending_video = None;
+        self.crypt_settings
+            .set_current_directory(folder, Some(&mut self.file_browser));
+    }
+
+    /// Start a movie in the persistent right-hand pane.  Called from the file
+    /// list, drag-and-drop and command-line opening.
+    pub fn start_video(&mut self, path: &Path, ctx: &egui::Context) {
+        let root = match &self.crypt_settings.current_folder {
+            Some(folder) if path.starts_with(folder) => folder.clone(),
+            _ => video::playlist_root_for(path),
+        };
+        let playlist = video::collect_video_playlist(&root);
+        self.start_video_playlist(path, playlist, ctx);
+    }
+
+    fn start_video_playlist(&mut self, path: &Path, playlist: Vec<PathBuf>, ctx: &egui::Context) {
+        self.audio.set_fullscreen(false, ctx);
+        self.audio.stop_audio();
+        self.file_browser.current_image = None;
+        self.file_browser.pending_video = None;
+        let decrypter = self.crypt_settings.get_decrypter().cloned();
+        if let Err(err) = self
+            .video
+            .open_in_playlist(path, playlist, ctx, decrypter.as_ref())
+        {
+            warn!("Failed to open video {}: {err}", path.display());
+        }
+    }
+
+    /// Full-UI entry for a video path (double-click, command line, open with).
+    pub fn open_video_in_full_ui(&mut self, path: &Path, ctx: &egui::Context) {
+        let folder = video::playlist_root_for(path);
+        self.viewer = None;
+        self.crypt_settings
+            .set_current_directory(folder, Some(&mut self.file_browser));
+        self.start_video(path, ctx);
+    }
+
+    /// Grid tiles hand over the exact movie order they display, so the
+    /// player's previous/next controls continue through the same collection.
+    fn play_video_from_gallery(
+        &mut self,
+        path: PathBuf,
+        playlist: Vec<PathBuf>,
+        folder: PathBuf,
+        ctx: &egui::Context,
+    ) {
+        self.viewer = None;
+        self.crypt_settings
+            .set_current_directory(folder, Some(&mut self.file_browser));
+        self.start_video_playlist(&path, playlist, ctx);
     }
 
     /// Drop everything restored from the previous session: opened folder,
@@ -102,6 +178,7 @@ impl ImageViewerApp {
         self.file_browser = FileBrowser::default();
         self.dropped_file = DroppedFile::default();
         self.image_viewer = ImageViewer::default();
+        self.video = VideoState::default();
         self.viewer = None;
     }
 
@@ -203,7 +280,8 @@ impl ImageViewerApp {
     }
 
     /// Leave viewer mode and show the regular browser UI for the file's folder.
-    fn open_in_full_ui(&mut self, path: &Path, ctx: &egui::Context) {
+    pub fn open_in_full_ui(&mut self, path: &Path, ctx: &egui::Context) {
+        self.video.close(ctx);
         let folder = if path.is_dir() {
             path.to_path_buf()
         } else {
@@ -252,7 +330,14 @@ impl eframe::App for ImageViewerApp {
             viewer.show(ui, &ctx);
             match viewer.action.take() {
                 Some(ViewerAction::OpenFull(path)) => self.open_in_full_ui(&path, &ctx),
-                Some(ViewerAction::PlayAudio(path)) => self.play_audio_in_full_ui(&path),
+                Some(ViewerAction::PlayAudio(path)) => self.play_audio_in_full_ui(&path, &ctx),
+                Some(ViewerAction::PlayVideo {
+                    path,
+                    playlist,
+                    folder,
+                }) => {
+                    self.play_video_from_gallery(path, playlist, folder, &ctx)
+                }
                 Some(ViewerAction::SaveImage(path)) => {
                     self.save_image_dialog(path);
                     self.viewer = Some(viewer);
@@ -275,9 +360,36 @@ impl eframe::App for ImageViewerApp {
         let decrypter = self.crypt_settings.get_decrypter().cloned();
         self.audio.tick(decrypter.as_ref());
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Video shortcuts are handled only while a movie pane is active.
+        // `was_video` preserves the pre-shortcut state so Esc is not also
+        // interpreted as the full-UI "clear picture" shortcut.
+        let was_video = self.video.is_active();
+        self.video.handle_shortcuts(&ctx, decrypter.as_ref());
+        if self.audio.is_audio_loaded()
+            && !self.video.is_active()
+            && self.file_browser.current_image.is_none()
+        {
+            self.audio.handle_shortcuts(&ctx, decrypter.as_ref());
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !was_video {
             self.file_browser.current_image = None;
             debug!("Esc pressed, current_image reset to None");
+        }
+
+        // Immersive playback: only the video and its compact transport bar.
+        if self.video.is_active() && self.video.is_fullscreen() {
+            self.video.show(ui, &ctx, decrypter.as_ref());
+            return;
+        }
+        // The music pane can use the same immersive full-window layout; its
+        // dark artwork card and footer are identical to the right-hand view.
+        if self.audio.is_audio_loaded()
+            && !self.video.is_active()
+            && self.file_browser.current_image.is_none()
+            && self.audio.is_fullscreen()
+        {
+            self.audio.show_full(ui, &ctx, decrypter.as_ref());
+            return;
         }
 
         Panel::top("top_panel").show(ui, |ui| {
@@ -286,6 +398,8 @@ impl eframe::App for ImageViewerApp {
                 if ui.button("打开文件夹…").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                         self.audio.stop_audio();
+                        self.audio.set_fullscreen(false, &ctx);
+                        self.video.close(&ctx);
                         self.file_browser.current_image = None;
                         self.crypt_settings
                             .set_current_directory(path, Some(&mut self.file_browser));
@@ -309,10 +423,10 @@ impl eframe::App for ImageViewerApp {
                     .clicked()
                 {
                     match opened_folder {
-                        Some(folder) => self.open_gallery(folder),
+                        Some(folder) => self.open_gallery(folder, &ctx),
                         None => {
                             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                self.open_gallery(folder);
+                                self.open_gallery(folder, &ctx);
                             }
                         }
                     }
@@ -386,8 +500,19 @@ impl eframe::App for ImageViewerApp {
                 );
             });
 
+        // A click on a movie row is a request handled by the application; the
+        // left-hand list keeps its original rendering and layout untouched.
+        if let Some(path) = self.file_browser.pending_video.take() {
+            self.start_video(&path, &ctx);
+        } else if self.video.is_active()
+            && (self.file_browser.current_image.is_some() || self.audio.is_audio_loaded())
+        {
+            // Clicking a picture/audio row switches away from the movie pane.
+            self.video.close(&ctx);
+        }
+
         // Audio takes over the main area while a track is open; opening a picture
-        // switches back to the image view (with a slim transport bar kept below).
+        // or movie switches back to its own right-hand view.
         let show_audio_view =
             self.audio.is_audio_loaded() && self.file_browser.current_image.is_none();
 
@@ -398,7 +523,9 @@ impl eframe::App for ImageViewerApp {
         }
 
         if show_audio_view {
-            self.audio.show_full(ui, decrypter.as_ref());
+            self.audio.show_full(ui, &ctx, decrypter.as_ref());
+        } else if self.video.is_active() {
+            self.video.show(ui, &ctx, decrypter.as_ref());
         } else {
             self.image_viewer
                 .show(ui, &mut self.crypt_settings, &mut self.file_browser);
@@ -491,3 +618,4 @@ mod tests {
         );
     }
 }
+
