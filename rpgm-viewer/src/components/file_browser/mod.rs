@@ -97,4 +97,3 @@ impl FileBrowser {
         self.reset_cache();
     }
 }
-

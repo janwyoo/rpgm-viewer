@@ -9,4 +9,3 @@ pub mod logger;
 pub mod ui_settings;
 pub mod video;
 pub mod viewer;
-

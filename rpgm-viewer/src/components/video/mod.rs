@@ -988,6 +988,15 @@ impl VideoState {
         self.fullscreen
     }
 
+    /// Path currently selected in the explicit (gallery) play list.  The
+    /// independent media viewer uses this to follow next/previous controls.
+    pub fn current_path(&self) -> Option<&Path> {
+        self.playlist
+            .get(self.playlist_index)
+            .filter(|_| self.session.is_some() || self.last_error.is_some())
+            .map(PathBuf::as_path)
+    }
+
     /// Open a movie in the right-hand viewer.  LQA1 is authenticated and
     /// decrypted in memory before FFmpeg sees any bytes.
     pub fn open(
@@ -1251,5 +1260,314 @@ Input #0, matroska,webm, from 'pipe:0':
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-}
+    fn pump(state: &mut VideoState, ctx: &egui::Context, duration: Duration) {
+        let end = Instant::now() + duration;
+        loop {
+            if let Some(session) = &mut state.session {
+                session.update(ctx);
+            }
+            if Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
 
+    /// Opt-in end-to-end check against a real encrypted WebM fixture.  Set
+    /// `RPGMVIEWER_TEST_VIDEO` to the fixture path before running ignored tests.
+    #[test]
+    #[ignore = "requires an opt-in encrypted WebM fixture and bundled FFmpeg"]
+    fn real_lqa1_video_controls_pause_seek_replay_volume() {
+        let path = PathBuf::from(
+            std::env::var("RPGMVIEWER_TEST_VIDEO")
+                .expect("set RPGMVIEWER_TEST_VIDEO to an encrypted WebM fixture"),
+        );
+        assert!(path.is_file(), "encrypted video fixture is not present");
+        let ctx = egui::Context::default();
+        let mut state = VideoState::default();
+        state.open(&path, &ctx, None).expect("authenticated LQ1 WebM opens");
+        {
+            let session = state.session.as_ref().unwrap();
+            assert_eq!((session.info.width, session.info.height), (1600, 900));
+            assert_eq!((session.info.decode_width, session.info.decode_height), (960, 540));
+            assert_eq!(session.info.fps, 60.0);
+            assert!(session.info.has_audio);
+            assert_eq!(session.info.video_codec, "vp9");
+        }
+
+        // First frame creates the texture and starts the wall clock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            pump(&mut state, &ctx, Duration::from_millis(10));
+            if state
+                .session
+                .as_ref()
+                .is_some_and(|session| session.texture.is_some() && session.anchor.is_some())
+            {
+                break;
+            }
+        }
+        assert!(state.session.as_ref().unwrap().texture.is_some(), "first frame reached the renderer");
+        assert!(state.is_playing());
+        pump(&mut state, &ctx, Duration::from_millis(420));
+        let playing = state.session.as_ref().unwrap().position();
+        assert!(playing > Duration::from_millis(250) && playing < Duration::from_secs(1), "clock should advance in real time, got {playing:?}");
+
+        // Pause freezes the clock and stops the audio player.
+        state.toggle_play(&ctx);
+        assert!(!state.is_playing());
+        let paused = state.session.as_ref().unwrap().position();
+        pump(&mut state, &ctx, Duration::from_millis(320));
+        let still_paused = state.session.as_ref().unwrap().position();
+        assert_eq!(paused, still_paused, "paused time must not advance");
+        assert!(state.session.as_ref().unwrap().audio.as_ref().is_some_and(|a| a.player.is_none()));
+
+        // Resume continues from the same position.
+        state.toggle_play(&ctx);
+        pump(&mut state, &ctx, Duration::from_millis(500));
+        let resumed = state.session.as_ref().unwrap().position();
+        assert!(resumed >= paused + Duration::from_millis(280), "resume should continue from {paused:?}, got {resumed:?}");
+        assert!(resumed < paused + Duration::from_millis(800));
+
+        // Forward seek while playing restarts FFmpeg at the target and starts a fresh clock.
+        let before_seek = resumed;
+        state.seek_relative(5.0, &ctx);
+        let target = before_seek + Duration::from_secs(5);
+        {
+            let session = state.session.as_ref().unwrap();
+            assert!(session.anchor.is_none(), "clock waits for the first frame after seek");
+            let error = if session.base >= target {
+                session.base - target
+            } else {
+                target - session.base
+            };
+            assert!(error < Duration::from_micros(2), "seek target rounding: base={:?}, target={:?}", session.base, target);
+            assert!(session.frames.is_empty());
+        }
+        // Output-side seeking decodes/discards from the start of the clip, so
+        // the new clock starts when the first post-seek frame actually arrives.
+        let seek_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < seek_deadline
+            && state.session.as_ref().unwrap().anchor.is_none()
+        {
+            pump(&mut state, &ctx, Duration::from_millis(16));
+        }
+        assert!(state.session.as_ref().unwrap().anchor.is_some(), "post-seek first frame timed out");
+        pump(&mut state, &ctx, Duration::from_millis(480));
+        let after_seek = state.session.as_ref().unwrap().position();
+        assert!(
+            after_seek >= target + Duration::from_millis(250) && after_seek < target + Duration::from_secs(1),
+            "after seek {after_seek:?} should be just above target {target:?}"
+        );
+
+        // Paused seek moves the picture but stays paused.
+        state.toggle_play(&ctx);
+        let paused_again = state.session.as_ref().unwrap().position();
+        state.seek_relative(-3.0, &ctx);
+        let paused_target = paused_again - Duration::from_secs(3);
+        pump(&mut state, &ctx, Duration::from_millis(350));
+        assert!(!state.is_playing());
+        let paused_error = {
+            let actual = state.session.as_ref().unwrap().position();
+            if actual >= paused_target { actual - paused_target } else { paused_target - actual }
+        };
+        assert!(paused_error < Duration::from_micros(2), "paused seek should land at {paused_target:?}");
+        assert!(state.session.as_ref().unwrap().have_new_frame, "paused seek should still decode its first frame");
+
+        // Volume changes reach the video audio player, and mute is reversible.
+        state.set_volume(0.25);
+        assert!((state.effective_volume() - 0.25).abs() < 1e-6);
+        if let Some(audio) = &state.session.as_ref().unwrap().audio {
+            assert!((audio.volume - 0.25).abs() < 1e-6);
+        }
+        state.toggle_mute();
+        assert!(state.muted && state.effective_volume() == 0.0);
+        if let Some(audio) = &state.session.as_ref().unwrap().audio {
+            assert_eq!(audio.volume, 0.0);
+        }
+        state.toggle_mute();
+        assert!(!state.muted && (state.effective_volume() - 0.25).abs() < 1e-6);
+
+        // Near the end, the player enters Ended; pressing play restarts at zero.
+        let duration = state.session.as_ref().unwrap().info.duration;
+        state.session.as_mut().unwrap().seek_to(duration - Duration::from_millis(260), true);
+        let end_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end_deadline
+            && state.session.as_ref().unwrap().phase != PlaybackPhase::Ended
+        {
+            pump(&mut state, &ctx, Duration::from_millis(20));
+        }
+        {
+            let session = state.session.as_ref().unwrap();
+            assert_eq!(
+                session.phase,
+                PlaybackPhase::Ended,
+                "short tail reaches Ended (position={:?}, base={:?}, queued={}, have_frame={}, error={:?})",
+                session.position(),
+                session.base,
+                session.frames.len(),
+                session.have_new_frame,
+                session.error
+            );
+            assert_eq!(session.position(), duration);
+            assert!(session.anchor.is_none());
+        }
+        state.toggle_play(&ctx);
+        pump(&mut state, &ctx, Duration::from_millis(600));
+        let replayed = state.session.as_ref().unwrap().position();
+        assert!(state.is_playing());
+        assert!(replayed > Duration::from_millis(200) && replayed < Duration::from_secs(1), "replay restarted at zero, got {replayed:?}");
+
+        state.close(&ctx);
+        assert!(!state.is_active());
+        assert!(state.session.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires opt-in encrypted media fixtures and the embedded FFmpeg executable"]
+    fn real_lqa1_previous_next_gallery_and_thumbnail() {
+        let root = PathBuf::from(
+            std::env::var("RPGMVIEWER_TEST_MOVIES")
+                .expect("set RPGMVIEWER_TEST_MOVIES to an encrypted movies fixture directory"),
+        );
+        let first = root.join("LQ_Liftoff.webm");
+        assert!(first.is_file(), "encrypted movies fixture is not present");
+
+        // Music tiles now come from every audio subfolder (bgm/Bgms/bgs/me/se).
+        let audio_root = root.parent().unwrap().join("audio");
+        let audio_gallery = crate::components::viewer::ViewerSession::from_folder(audio_root);
+        assert_eq!(audio_gallery.siblings.len(), 1122, "all encrypted audio appears in the grid");
+        assert!(audio_gallery.siblings.iter().all(|path| crate::components::audio::is_audio_path(path)));
+        assert!(audio_gallery.siblings.iter().any(|p| p.file_name().is_some_and(|n| n == "Bar-Noir_Theme.ogg")));
+        assert!(audio_gallery.siblings.iter().any(|p| p.extension().is_some_and(|e| e == "flac")));
+
+        // The actual gallery session flattens the nested movie collection.
+        let gallery = crate::components::viewer::ViewerSession::from_folder(root.clone());
+        assert_eq!(gallery.siblings.len(), 213);
+        assert!(gallery.siblings.iter().all(|path| is_video_path(path)));
+        // ViewerSession canonicalizes paths, which on Windows adds the
+        // `\\?\` verbatim prefix; compare the actual path tail.
+        assert!(gallery.siblings[0].ends_with("movies/LQ_Liftoff.webm"));
+        assert!(
+            gallery.siblings[212].ends_with("lq_walkie/wk_idle_e07.webm"),
+            "last gallery entry: {:?}",
+            gallery.siblings[212]
+        );
+
+        // A real decoded preview frame, not a placeholder icon.
+        let (w, h, pixels) = video_thumbnail(&first, 160, 90).expect("real LQ1 thumbnail");
+        assert_eq!((w, h), (160, 90));
+        assert_eq!(pixels.len(), 160 * 90 * 4);
+        let alphas_are_opaque = pixels.chunks_exact(4).all(|p| p[3] == 255);
+        let distinct_colors: std::collections::HashSet<[u8; 3]> = pixels
+            .chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect();
+        assert!(alphas_are_opaque);
+        let visible_pixels = pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 24)
+            .count();
+        eprintln!(
+            "real thumbnail: distinct colors={}, visible pixels={visible_pixels}/{}",
+            distinct_colors.len(),
+            w * h
+        );
+        assert!(
+            distinct_colors.len() > 8 && visible_pixels > 500,
+            "thumbnail should contain a real, non-black picture frame: colors={}, visible={visible_pixels}",
+            distinct_colors.len()
+        );
+
+        // Previous/next works through the recursive movie collection and wraps.
+        let ctx = egui::Context::default();
+        let mut state = VideoState::default();
+        state.open(&first, &ctx, None).unwrap();
+        assert_eq!(state.playlist.len(), 213);
+        assert_eq!(state.playlist_index, 0);
+        state.play_relative(1, &ctx, None).unwrap();
+        assert_eq!(state.playlist_index, 1);
+        let second = state.session.as_ref().unwrap().path.clone();
+        assert_ne!(second, first);
+        assert_eq!(second, root.join("lq_cg").join("cabin_ride_01.webm"));
+        pump(&mut state, &ctx, Duration::from_millis(900));
+        assert!(state.session.as_ref().unwrap().texture.is_some(), "next movie rendered a frame");
+        state.play_relative(-1, &ctx, None).unwrap();
+        assert_eq!(state.playlist_index, 0);
+        assert_eq!(state.session.as_ref().unwrap().path, first);
+        state.play_relative(-1, &ctx, None).unwrap();
+        assert_eq!(state.playlist_index, 212);
+        // The folder-playlist DFS visits lq_walkie's own files before its
+        // subfolders, so its final entry differs from the grid's global sort.
+        assert!(state.session.as_ref().unwrap().path.ends_with("lq_walkie/seq/vcall8_mv_4.webm"));
+        state.close(&ctx);
+    }
+
+    /// Opt-in sweep of the viewer decode path (Rust AES-GCM -> in-memory
+    /// plaintext -> FFmpeg pipe -> RGBA -> egui texture) for every movie in an
+    /// encrypted fixture directory supplied through `RPGMVIEWER_TEST_MOVIES`.
+    #[test]
+    #[ignore = "requires an opt-in encrypted movies fixture and bundled FFmpeg"]
+    fn real_lqa1_all_213_movies_deliver_first_frame() {
+        let root = PathBuf::from(
+            std::env::var("RPGMVIEWER_TEST_MOVIES")
+                .expect("set RPGMVIEWER_TEST_MOVIES to an encrypted movies fixture directory"),
+        );
+        assert!(root.is_dir(), "encrypted movies fixture is not present");
+        let mut files: Vec<PathBuf> = walkdir::WalkDir::new(&root)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.into_path())
+            .filter(|path| is_video_path(path))
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 213, "all bundled movies should be enumerated");
+
+        let started = Instant::now();
+        let mut checked = 0usize;
+        for path in &files {
+            let ctx = egui::Context::default();
+            let mut state = VideoState::default();
+            state.open(path, &ctx, None).unwrap_or_else(|err| {
+                panic!("open failed for {}: {err}", path.display())
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                pump(&mut state, &ctx, Duration::from_millis(8));
+                let session = state.session.as_ref().unwrap();
+                if let Some(error) = &session.error {
+                    panic!("decode failed for {}: {error}", path.display());
+                }
+                if session.texture.is_some() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for first frame: {}",
+                    path.display()
+                );
+            }
+            let session = state.session.as_ref().unwrap();
+            let texture = session.texture.as_ref().unwrap();
+            assert_eq!(
+                texture.size(),
+                [
+                    session.info.decode_width as usize,
+                    session.info.decode_height as usize
+                ],
+                "texture dimensions for {}",
+                path.display()
+            );
+            assert!(session.frames.len() <= FRAME_QUEUE + 2);
+            assert!(session.info.fps > 0.0 && session.info.duration > Duration::ZERO);
+            state.close(&ctx);
+            checked += 1;
+        }
+        assert_eq!(checked, 213);
+        eprintln!(
+            "all {checked} LQA1 movies opened, authenticated, decoded a first frame and produced an egui texture in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+}

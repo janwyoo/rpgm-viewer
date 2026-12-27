@@ -600,4 +600,3 @@ impl FileBrowser {
         }
     }
 }
-

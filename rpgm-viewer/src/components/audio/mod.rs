@@ -64,7 +64,7 @@ pub struct PlaylistItem {
 }
 
 impl PlaylistItem {
-    fn new(path: PathBuf) -> Self {
+    pub fn from_path(path: PathBuf) -> Self {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -95,7 +95,7 @@ pub fn collect_playlist_in(dir: &Path) -> Vec<PlaylistItem> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_file() && is_audio_path(path))
-        .map(PlaylistItem::new)
+        .map(PlaylistItem::from_path)
         .collect();
     items.sort_by_key(|item| item.name.to_ascii_lowercase());
     items
@@ -568,6 +568,24 @@ mod tests {
     }
 
     #[test]
+    fn lqa1_wav_is_decrypted_for_the_player() {
+        // The fixture's authenticated path is `audio/se/lqa1-test.wav`.
+        let fixture: &[u8] =
+            include_bytes!("../../../tests/fixtures/audio/se/lqa1-test.wav");
+        let path = Path::new(r"C:\Game\www\audio\se\lqa1-test.wav");
+        let plain = crate::components::asset_io::decode_media_bytes(
+            path,
+            fixture.to_vec(),
+            None,
+        )
+        .expect("LQA1 WAV should decrypt without a manually configured XOR key");
+        assert!(plain.starts_with(b"RIFF") && &plain[8..12] == b"WAVE");
+        let decoder = rodio::Decoder::try_from(std::io::Cursor::new(plain))
+            .expect("decrypted WAV should be playable");
+        assert!(decoder.count() > 500);
+    }
+
+    #[test]
     fn collects_audio_files_sorted_by_name() {
         let dir = std::env::temp_dir().join(format!("rpgm-playlist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -633,4 +651,3 @@ mod tests {
         assert!((state.get_volume() - 0.6).abs() < 1e-6);
     }
 }
-

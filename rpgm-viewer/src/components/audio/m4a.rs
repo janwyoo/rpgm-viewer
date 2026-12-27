@@ -290,4 +290,3 @@ mod tests {
         assert_eq!(normalize_for_rodio(broken.clone()), broken, "unknown moov layout left untouched");
     }
 }
-

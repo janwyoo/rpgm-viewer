@@ -1,6 +1,5 @@
-use log::info;
-
 use crate::components::{crypt_manager::CryptManager, file_browser::FileBrowser};
+use crate::theme;
 
 use super::ImageViewer;
 
@@ -11,7 +10,6 @@ impl ImageViewer {
         crypt_manager: &mut CryptManager,
         file_browser: &mut FileBrowser,
     ) {
-        let ctx = ui.ctx().clone();
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some((path, texture)) = &file_browser.current_image {
                 egui::containers::Frame::new().show(ui, |ui| {
@@ -37,36 +35,79 @@ impl ImageViewer {
                     );
                 });
             } else {
+                // Startup blank state: exactly three elements, as one compact
+                // group centered in the central area.  Colours come from the
+                // active theme so both dark purple and light stay coherent.
+                let accent = theme::primary_button();
                 ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.4);
-                    ui.heading("欢迎使用 RPGM 素材查看器");
-                    ui.add_space(20.0);
-                    if ui.button("📁 打开文件夹…").clicked() {
+                    let text_color = ui.visuals().text_color();
+                    let secondary_color = ui.visuals().widgets.noninteractive.fg_stroke.color;
+                    // Optical centering: use the compact visual mass of the
+                    // group rather than its full painted bounds, so the single
+                    // bright CTA balances the lighter title/description above.
+                    const GROUP_HEIGHT: f32 = 110.0;
+                    ui.add_space(((ui.available_height() - GROUP_HEIGHT) * 0.5).max(24.0));
+
+                    // 1. Short welcome title.
+                    ui.label(
+                        egui::RichText::new("欢迎使用 RPGMViewer")
+                            .heading()
+                            .strong()
+                            .color(text_color),
+                    );
+                    ui.add_space(14.0);
+
+                    // 2. One plain-language sentence describing what the app does.
+                    ui.label(
+                        egui::RichText::new(
+                            "浏览、播放并导出 RPG Maker 游戏中的图片、音频与视频素材。",
+                        )
+                        .size(15.0)
+                        .color(secondary_color),
+                    );
+                    ui.add_space(26.0);
+
+                    // 3. The single prominent call to action.  Scope only this
+                    // button so its filled primary style cannot leak elsewhere.
+                    let response = ui
+                        .scope(|ui| {
+                            let widgets = &mut ui.style_mut().visuals.widgets;
+                            widgets.inactive.bg_fill = accent.fill;
+                            widgets.inactive.weak_bg_fill = accent.fill;
+                            widgets.inactive.bg_stroke =
+                                egui::Stroke::new(1.0, accent.stroke);
+                            widgets.inactive.fg_stroke =
+                                egui::Stroke::new(1.0, accent.text);
+
+                            widgets.hovered.bg_fill = accent.hover;
+                            widgets.hovered.weak_bg_fill = accent.hover;
+                            widgets.hovered.bg_stroke =
+                                egui::Stroke::new(1.0, accent.stroke);
+                            widgets.hovered.fg_stroke =
+                                egui::Stroke::new(1.0, accent.text);
+
+                            widgets.active.bg_fill = accent.pressed;
+                            widgets.active.weak_bg_fill = accent.pressed;
+                            widgets.active.bg_stroke =
+                                egui::Stroke::new(1.0, accent.stroke);
+                            widgets.active.fg_stroke =
+                                egui::Stroke::new(1.0, accent.text);
+
+                            ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("打开游戏素材文件夹")
+                                        .strong()
+                                        .size(15.0)
+                                        .color(accent.text),
+                                )
+                                .min_size(egui::vec2(260.0, 46.0))
+                                .corner_radius(egui::CornerRadius::same(12)),
+                            )
+                        })
+                        .inner;
+                    if response.clicked() {
                         if let Some(path) = rfd::FileDialog::new().pick_folder() {
                             crypt_manager.set_current_directory(path, Some(file_browser));
-                        }
-                    }
-                    ui.add_space(10.0);
-                    if ui.button("🖼 打开图片…").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter(
-                                "图片文件",
-                                &["png", "jpg", "jpeg", "gif", "bmp", "webp", "png_", "rpgmvp"],
-                            )
-                            .pick_file()
-                        {
-                            if let Some(decrypter) = crypt_manager.get_decrypter() {
-                                match Self::load_image(&path, &ctx, Some(decrypter.clone())) {
-                                    Some(texture) => {
-                                        file_browser.current_image =
-                                            Some((path.to_path_buf(), texture));
-                                    }
-                                    None => {
-                                        info!("Failed to load image, resetting to welcome screen");
-                                        file_browser.current_image = None;
-                                    }
-                                }
-                            }
                         }
                     }
                 });

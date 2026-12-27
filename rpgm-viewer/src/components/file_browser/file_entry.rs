@@ -174,22 +174,22 @@ mod tests {
     fn encrypted_video_folder_lists_movies_with_other_assets() {
         let root = std::env::temp_dir().join(format!("rpgm-file-entry-videos-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("gallery")).unwrap();
-        std::fs::write(root.join("sample.webm"), b"not-a-real-container").unwrap();
+        std::fs::create_dir_all(root.join("lq_cg")).unwrap();
+        std::fs::write(root.join("LQ_Liftoff.webm"), b"not-a-real-container").unwrap();
         std::fs::write(root.join("song.ogg"), b"OggS").unwrap();
         std::fs::write(root.join("readme.txt"), b"ignored").unwrap();
-        std::fs::write(root.join("gallery").join("clip.webm"), b"placeholder").unwrap();
+        std::fs::write(root.join("lq_cg").join("clip.webm"), b"placeholder").unwrap();
 
         // Root of a selected movies directory: folder + supported files, but
         // the .webm is no longer silently filtered out of the list.
         let direct = FileEntry::collect_entries(&root);
         let names: Vec<String> = direct.iter().map(FileEntry::name).collect();
-        assert_eq!(names, vec!["gallery", "sample.webm", "song.ogg"]);
-        assert!(direct.iter().any(|entry| entry.name() == "sample.webm" && !entry.is_folder));
+        assert_eq!(names, vec!["lq_cg", "LQ_Liftoff.webm", "song.ogg"]);
+        assert!(direct.iter().any(|entry| entry.name() == "LQ_Liftoff.webm" && !entry.is_folder));
 
         // Expanding the folder through the normal flat-tree helper exposes
         // its nested movies too.
-        let expanded = vec![root.join("gallery")];
+        let expanded = vec![root.join("lq_cg")];
         let flat = FileEntry::recursive_collect_entries_flat(&root, 0, &expanded);
         let names: Vec<String> = flat.iter().map(FileEntry::name).collect();
         assert!(names.contains(&"clip.webm".to_string()));
@@ -233,4 +233,3 @@ impl FileEntry {
             .to_string()
     }
 }
-

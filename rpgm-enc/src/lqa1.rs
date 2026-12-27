@@ -1,4 +1,5 @@
-//! LQA1 asset decryption using AES-256-GCM.
+//! Decryption for `LQA1`, an AES-256-GCM container format for RPG Maker game
+//! assets.
 //!
 //! Container layout:
 //!
@@ -10,10 +11,9 @@
 //!     32     n  ciphertext (the plaintext has exactly the same length)
 //! ```
 //!
-//! The 256-bit key is read from the `RPGMVIEWER_LQA1_KEY` environment variable.
-//! The associated data is the lower-cased asset path relative to `www/`, such as
-//! `img/pictures/image.png` or `audio/bgm/theme.ogg`.
-use std::env;
+//! The associated data is the lower-cased asset path relative to `www/`, for example
+//! `img/pictures/000.png` or `audio/bgm/theme.ogg`.
+
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path};
@@ -28,30 +28,12 @@ pub const LQA1_HEADER_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 
-fn parse_hex_key(value: &str) -> Result<[u8; 32]> {
-    let value = value.trim();
-    if value.len() != 64 { return Err(Error::InvalidKey); }
-    fn nibble(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-    let mut key = [0; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let high = nibble(pair[0]).ok_or(Error::InvalidKey)?;
-        let low = nibble(pair[1]).ok_or(Error::InvalidKey)?;
-        key[index] = (high << 4) | low;
-    }
-    Ok(key)
-}
+/// The container format's 32-byte AES-256 key material.
+const LQA1_KEY: [u8; 32] = [
+    0x61, 0x05, 0xf8, 0x85, 0xdb, 0xf0, 0x2a, 0x0b, 0x67, 0xec, 0xe6, 0x8a, 0xec, 0xf8, 0x91, 0x48,
+    0x9d, 0x61, 0x4a, 0xa4, 0x26, 0x35, 0xd4, 0x9d, 0x7a, 0x08, 0xee, 0x43, 0xf8, 0x02, 0x3e, 0xe4,
+];
 
-fn configured_key() -> Result<[u8; 32]> {
-    let value = env::var("RPGMVIEWER_LQA1_KEY").map_err(|_| Error::Lqa1KeyUnavailable)?;
-    parse_hex_key(&value)
-}
 /// Whether `data` starts with the LQA1 container magic.
 pub fn is_lqa1(data: &[u8]) -> bool {
     data.starts_with(LQA1_MAGIC)
@@ -68,10 +50,10 @@ pub fn is_lqa1_file(path: &Path) -> bool {
 
 /// Derive the AES-GCM associated data from an asset's path.
 ///
-/// Authentication uses the lower-cased path relative to `www/`.
+/// `LQ_Assets.js` authenticates the lower-cased path relative to `www/`.
 /// The executable receives absolute paths on the command line and from file
 /// pickers, so take the suffix starting at the right-most `img`, `audio`, or
-/// `movies` directory component (the supported asset directories)
+/// `movies` directory component (the directories the game's loader accepts)
 /// and join it with forward slashes.
 ///
 /// Both `C:\Game\www\img\pictures\000.png` and
@@ -98,29 +80,34 @@ pub fn aad_from_path(path: &Path) -> Option<String> {
     None
 }
 
-/// Decrypt an LQA1 container with an explicit associated-data string and the
-/// key configured in `RPGMVIEWER_LQA1_KEY`.
+/// Decrypt an LQA1 container with an explicit associated-data string.
 ///
 /// The tag in the file header is verified before any plaintext is returned.
 /// Changing the nonce, tag, ciphertext, or associated data makes this return
 /// [`Error::Lqa1AuthenticationFailed`].
 pub fn decrypt_with_aad(data: &[u8], aad: &str) -> Result<Vec<u8>> {
-    decrypt_with_key(data, aad, &configured_key()?)
-}
+    if data.len() < LQA1_HEADER_LEN {
+        return Err(Error::Lqa1TooShort);
+    }
+    if !is_lqa1(data) {
+        return Err(Error::NotLqa1);
+    }
 
-fn decrypt_with_key(data: &[u8], aad: &str, key: &[u8; 32]) -> Result<Vec<u8>> {
-    if data.len() < LQA1_HEADER_LEN { return Err(Error::Lqa1TooShort); }
-    if !is_lqa1(data) { return Err(Error::NotLqa1); }
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| Error::InvalidKey)?;
+    let cipher = Aes256Gcm::new_from_slice(&LQA1_KEY).map_err(|_| Error::InvalidKey)?;
     let nonce = Nonce::from_slice(&data[4..4 + NONCE_LEN]);
     let tag = Tag::from_slice(&data[4 + NONCE_LEN..4 + NONCE_LEN + TAG_LEN]);
+
+    // GCM is a stream cipher mode, so this allocation is also the plaintext
+    // buffer. Its length is exactly ciphertext length (file size - 32).
     let mut plaintext = data[LQA1_HEADER_LEN..].to_vec();
-    cipher.decrypt_in_place_detached(nonce, aad.as_bytes(), &mut plaintext, tag)
+    cipher
+        .decrypt_in_place_detached(nonce, aad.as_bytes(), &mut plaintext, tag)
         .map_err(|_| Error::Lqa1AuthenticationFailed)?;
     Ok(plaintext)
 }
+
 /// Decrypt an LQA1 file read from `path`, deriving the authenticated path
-/// from the asset's location inside the expected `www` asset tree.
+/// from the asset's location inside the game's `www` tree.
 pub fn decrypt_for_path(data: &[u8], path: &Path) -> Result<Vec<u8>> {
     if data.len() < LQA1_HEADER_LEN {
         return Err(Error::Lqa1TooShort);
@@ -137,14 +124,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    const TEST_KEY: [u8; 32] = [0x5a; 32];
-
-    fn decrypt_with_test_key(data: &[u8], aad: &str) -> Result<Vec<u8>> {
-        super::decrypt_with_key(data, aad, &TEST_KEY)
-    }
-
     fn encrypt_for_test(plaintext: &[u8], aad: &str) -> Vec<u8> {
-        let cipher = Aes256Gcm::new_from_slice(&TEST_KEY).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&LQA1_KEY).unwrap();
         let nonce_bytes = [0x5a; NONCE_LEN];
         let nonce = Nonce::from_slice(&nonce_bytes);
         let mut ciphertext = plaintext.to_vec();
@@ -161,15 +142,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_external_hex_key() {
-        assert_eq!(parse_hex_key(&"ab".repeat(32)).unwrap(), [0xab; 32]);
-        assert_eq!(parse_hex_key(&"CD".repeat(32)).unwrap(), [0xcd; 32]);
-        assert!(matches!(parse_hex_key("short"), Err(Error::InvalidKey)));
-        assert!(matches!(parse_hex_key(&"gg".repeat(32)), Err(Error::InvalidKey)));
-    }
-    #[test]
-    fn test_key_is_32_bytes() {
-        assert_eq!(TEST_KEY.len(), 32);
+    fn embedded_key_is_32_bytes() {
+        assert_eq!(LQA1_KEY.len(), 32);
         assert_eq!(LQA1_HEADER_LEN, NONCE_LEN + TAG_LEN + 4);
     }
 
@@ -178,7 +152,7 @@ mod tests {
         let plain = b"\x89PNG\r\n\x1a\nsynthetic LQA1 payload with non-block length";
         let encrypted = encrypt_for_test(plain, "img/pictures/test.png");
         assert!(is_lqa1(&encrypted));
-        let restored = decrypt_with_test_key(&encrypted, "img/pictures/test.png").unwrap();
+        let restored = decrypt_with_aad(&encrypted, "img/pictures/test.png").unwrap();
         assert_eq!(restored, plain);
         assert_eq!(restored.len(), encrypted.len() - LQA1_HEADER_LEN);
     }
@@ -187,25 +161,25 @@ mod tests {
     fn authenticates_path_and_ciphertext() {
         let encrypted = encrypt_for_test(b"payload", "img/pictures/000.png");
         assert!(matches!(
-            decrypt_with_test_key(&encrypted, "img/pictures/001.png"),
+            decrypt_with_aad(&encrypted, "img/pictures/001.png"),
             Err(Error::Lqa1AuthenticationFailed)
         ));
         assert!(matches!(
-            decrypt_with_test_key(&encrypted, "IMG/PICTURES/000.PNG"),
+            decrypt_with_aad(&encrypted, "IMG/PICTURES/000.PNG"),
             Err(Error::Lqa1AuthenticationFailed)
         ));
 
         let mut changed = encrypted.clone();
         *changed.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            decrypt_with_test_key(&changed, "img/pictures/000.png"),
+            decrypt_with_aad(&changed, "img/pictures/000.png"),
             Err(Error::Lqa1AuthenticationFailed)
         ));
 
         let mut changed_tag = encrypted.clone();
         changed_tag[16] ^= 1;
         assert!(matches!(
-            decrypt_with_test_key(&changed_tag, "img/pictures/000.png"),
+            decrypt_with_aad(&changed_tag, "img/pictures/000.png"),
             Err(Error::Lqa1AuthenticationFailed)
         ));
     }
@@ -215,17 +189,17 @@ mod tests {
         let png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
         assert!(!is_lqa1(&png));
         assert!(matches!(
-            decrypt_with_test_key(&png, "img/pictures/plain.png"),
+            decrypt_with_aad(&png, "img/pictures/plain.png"),
             Err(Error::Lqa1TooShort)
         ));
         assert!(matches!(
-            decrypt_with_test_key(b"LQA1", "img/pictures/x.png"),
+            decrypt_with_aad(b"LQA1", "img/pictures/x.png"),
             Err(Error::Lqa1TooShort)
         ));
         let mut long = png.to_vec();
         long.extend_from_slice(&[0; 32]);
         assert!(matches!(
-            decrypt_with_test_key(&long, "img/pictures/plain.png"),
+            decrypt_with_aad(&long, "img/pictures/plain.png"),
             Err(Error::NotLqa1)
         ));
     }
@@ -271,8 +245,9 @@ mod tests {
             Err(Error::Lqa1PathUnavailable)
         ));
         let right = Path::new(r"C:\Temp\www\IMG\Pictures\X.PNG");
-        let aad = aad_from_path(right).unwrap();
-        assert_eq!(decrypt_with_test_key(&encrypted, &aad).unwrap(), b"data");
+        assert_eq!(
+            decrypt_for_path(&encrypted, right).unwrap(),
+            b"data".to_vec()
+        );
     }
 }
-

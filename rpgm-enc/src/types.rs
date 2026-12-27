@@ -366,9 +366,6 @@ pub enum Error {
     #[error("LQA1 file is too short")]
     Lqa1TooShort,
 
-    #[error("LQA1 key is not configured; set RPGMVIEWER_LQA1_KEY to 64 hexadecimal characters")]
-    Lqa1KeyUnavailable,
-
     #[error("Not an LQA1 file")]
     NotLqa1,
 
@@ -408,4 +405,3 @@ fn ogg_crc32(data: &[u8]) -> u32 {
     }
     crc
 }
-

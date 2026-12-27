@@ -636,4 +636,3 @@ fn paint_loading(ui: &Ui, painter: &Painter, center: Pos2) {
         TEXT_DIM,
     );
 }
-
